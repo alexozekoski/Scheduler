@@ -7,54 +7,198 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
+ * A task scheduler backed by a fixed (resizable) number of executor threads.
+ * <p>
+ * Tasks can run once immediately, once after a delay, or repeatedly at a fixed
+ * interval. When several tasks are due at the same time, the most overdue runs
+ * first, weighted by its priority (see {@link Task}). With one executor (the
+ * default) tasks run strictly one at a time, in order; with more executors they
+ * run in parallel.
+ *
+ * <pre>{@code
+ * Scheduler scheduler = new Scheduler("Worker");
+ * scheduler.start();
+ *
+ * scheduler.execute(() -> System.out.println("now"));
+ * scheduler.schedule(() -> System.out.println("in 2 s"), 2000);
+ * scheduler.scheduleAtInterval(() -> System.out.println("every second"), 1000);
+ *
+ * String value = scheduler.execute(() -> "result"); // blocks for the result
+ *
+ * scheduler.shutdown();
+ * }</pre>
+ *
+ * <h2>Runnable or Callable</h2>
+ * Overloads taking a {@link Runnable} or {@link TaskRunnable} return the
+ * {@link Task} immediately. Overloads taking a {@link Callable} block until the
+ * result is ready and return it. A lambda that returns a value (or only
+ * throws) matches the {@code Callable} overload, so
+ * {@code schedule(() -> compute(), 1000)} blocks. Use a block body,
+ * {@code schedule(() -> { compute(); }, 1000)}, or cast to {@code Runnable} to
+ * get the {@code Task} instead.
+ *
+ * <h2>Threads</h2>
+ * Executors use platform threads by default, or virtual threads on Java 21+
+ * ({@code virtualThread} constructors). They are non-daemon unless
+ * {@link #setDaemon(boolean)} is used. Tasks may be scheduled before
+ * {@link #start()}; they wait until the executors start.
+ *
+ * <h2>Errors</h2>
+ * A task that throws never kills its executor: the error is stored in the
+ * task, passed to {@link Task#onCatch(TaskException)} (or printed) and to
+ * {@link #onError(Task, Exception)}.
+ *
+ * <h2>Thread safety</h2>
+ * All public methods are thread-safe and can be called from any thread,
+ * including from inside tasks. Listener and shutdown callbacks never run while
+ * the scheduler lock is held.
  *
  * @author alexo
  */
 public class Scheduler {
 
+    /**
+     * Print warnings to {@code System.err} about risky usage, such as waiting for a
+     * task result from an executor thread. Default {@code true}.
+     */
     public static boolean SHOW_WARNINGS = true;
-    
+
+    /**
+     * Global switch for virtual threads. When {@code false}, schedulers created
+     * with {@code virtualThread = true} use platform threads instead. Read at
+     * construction time. Default {@code true}.
+     */
     public static boolean ALLOW_VIRTUAL_THREADS = true;
 
+    /**
+     * Every scheduler that has been started and not yet shut down. Synchronize on
+     * the list while iterating it.
+     */
     public static final List<Scheduler> ALL_ALIVE_SCHEDULERS = Collections.synchronizedList(new ArrayList());
 
+    /**
+     * Source of the incremental scheduler ids.
+     */
+    private static final AtomicLong NEXT_ID = new AtomicLong(1);
+
+    /**
+     * Unique id of this scheduler.
+     */
+    private final long id;
+
+    /**
+     * Queue of tasks not yet held by an executor, in execution order.
+     */
     private final LinkedList<Task> tasks = new LinkedList<>();
 
+    /**
+     * Next task id.
+     */
     private volatile long taskId = 1;
 
+    /**
+     * Sum of all execution times, in milliseconds.
+     */
+    private volatile long totalTaskExecutionTime = 0;
+
+    /**
+     * Total number of executions.
+     */
+    private volatile long totalTasksCompleted = 0;
+
+    /**
+     * Shut down automatically when no tasks are left.
+     */
     private volatile boolean shutdownOnCompleteAllTasks = false;
 
+    /**
+     * Log of the last {@link #logSize} completed tasks.
+     */
     private volatile LinkedList<Task> tasksCompleted = new LinkedList();
 
+    /**
+     * Maximum size of {@link #tasksCompleted}.
+     */
     private volatile int logSize = 0;
 
-    private final Executor[] executors;
+    /**
+     * Executor slots; a slot is {@code null} when its executor ended or was retired.
+     */
+    private volatile Executor[] executors;
 
+    /**
+     * Scheduler name, also used for the executor thread names.
+     */
     private String name;
 
+    /**
+     * {@code true} if executors run on virtual threads.
+     */
     private final boolean virtualThread;
 
+    /**
+     * {@code true} if platform executor threads are created as daemon threads.
+     */
+    private volatile boolean daemon;
+
+    /**
+     * {@code true} once {@link #start()} has been called.
+     */
     private volatile boolean started = false;
 
+    /**
+     * {@code true} once {@link #shutdown()} has been called.
+     */
     private volatile boolean isShutdown = false;
 
+    /**
+     * {@code true} when no new tasks are accepted (shutting down).
+     */
+    private volatile boolean closing = false;
+
+    /**
+     * {@code true} after the shutdown finished and the callback ran.
+     */
+    private boolean shutdownCompleted = false;
+
+    /**
+     * Registered task listeners.
+     */
     private final List<TaskListener> listeners = new ArrayList<>();
 
+    /**
+     * Callback set by {@link #onShutdown(Runnable)}.
+     */
     private volatile Runnable onShutdown = null;
 
+    /**
+     * {@return the scheduler whose executor is the current thread, or {@code null}
+     * if the current thread is not an executor}
+     */
     public static Scheduler getSchedulerByCurrentThread() {
         return getSchedulerByThread(Thread.currentThread());
     }
 
+    /**
+     * Finds the running scheduler that owns a thread.
+     *
+     * @param thread the thread to look up, may be {@code null}
+     * @return the scheduler whose executor is {@code thread}, or {@code null}
+     */
     public static Scheduler getSchedulerByThread(Thread thread) {
+        if (thread == null) {
+            return null;
+        }
         synchronized (ALL_ALIVE_SCHEDULERS) {
             for (Scheduler scheduler : ALL_ALIVE_SCHEDULERS) {
                 for (Thread t : scheduler.getExecutors()) {
@@ -67,129 +211,614 @@ public class Scheduler {
         return null;
     }
 
+    /**
+     * Creates a scheduler with a default name, 1 executor, no task log, platform threads, non-daemon threads.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     */
     public Scheduler() {
         this(null);
     }
 
+    /**
+     * Creates a scheduler with 1 executor, no task log, platform threads, non-daemon threads.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     */
     public Scheduler(String name) {
         this(name, false);
     }
 
+    /**
+     * Creates a scheduler with no task log, platform threads, non-daemon threads.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param executors number of executor threads, at least 1
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     */
     public Scheduler(String name, int executors) {
         this(name, executors, 0, false);
     }
 
+    /**
+     * Creates a scheduler with platform threads, non-daemon threads.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param executors number of executor threads, at least 1
+     * @param logsSize how many completed tasks to keep for {@link #toJson()}; 0 disables the log
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     * @throws IllegalArgumentException if {@code logsSize} is negative
+     */
     public Scheduler(String name, int executors, int logsSize) {
         this(name, executors, logsSize, false);
     }
 
+    /**
+     * Creates a scheduler with a default name, no task log, platform threads, non-daemon threads.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param executors number of executor threads, at least 1
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     */
     public Scheduler(int executors) {
         this(null, executors, 0, false);
     }
 
+    /**
+     * Creates a scheduler with a default name, 1 executor, no task log, non-daemon threads (virtual threads are always daemon).
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     */
     public Scheduler(boolean virtualThread) {
         this(null, virtualThread);
     }
 
+    /**
+     * Creates a scheduler with a default name, no task log, non-daemon threads (virtual threads are always daemon).
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param executors number of executor threads, at least 1
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     */
     public Scheduler(int executors, boolean virtualThread) {
         this(null, executors, 0, virtualThread);
     }
 
+    /**
+     * Creates a scheduler with no task log, non-daemon threads (virtual threads are always daemon).
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param executors number of executor threads, at least 1
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     */
     public Scheduler(String name, int executors, boolean virtualThread) {
-        this(null, executors, 0, virtualThread);
+        this(name, executors, 0, virtualThread);
     }
 
+    /**
+     * Creates a scheduler with 1 executor, no task log, non-daemon threads (virtual threads are always daemon).
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     */
     public Scheduler(String name, boolean virtualThread) {
         this(name, 1, 0, virtualThread);
     }
 
+    /**
+     * Creates a scheduler with non-daemon threads (virtual threads are always daemon).
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param executors number of executor threads, at least 1
+     * @param logsSize how many completed tasks to keep for {@link #toJson()}; 0 disables the log
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     * @throws IllegalArgumentException if {@code logsSize} is negative
+     */
     public Scheduler(String name, int executors, int logsSize, boolean virtualThread) {
+        this(name, executors, logsSize, virtualThread, false);
+    }
+
+    /**
+     * Creates a scheduler with no task log.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param executors number of executor threads, at least 1
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     * @param daemon make the executor threads daemon, so they do not keep the JVM alive (see
+     * {@link #setDaemon(boolean)})
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     */
+    public Scheduler(String name, int executors, boolean virtualThread, boolean daemon) {
+        this(name, executors, 0, virtualThread, daemon);
+    }
+
+    /**
+     * Creates a scheduler with 1 executor and no task log.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     * @param daemon make the executor threads daemon, so they do not keep the JVM alive (see
+     * {@link #setDaemon(boolean)})
+     */
+    public Scheduler(String name, boolean virtualThread, boolean daemon) {
+        this(name, 1, 0, virtualThread, daemon);
+    }
+
+    /**
+     * Creates a scheduler.
+     * Call {@link #start()} to start the executors; tasks can be scheduled before that.
+     *
+     * @param name scheduler name, also used to name the executor threads; {@code null} for a default name
+     * @param executors number of executor threads, at least 1
+     * @param logsSize how many completed tasks to keep for {@link #toJson()}; 0 disables the log
+     * @param virtualThread run executors on virtual threads; only takes effect on Java 21+ when
+     * {@link #ALLOW_VIRTUAL_THREADS} is {@code true}
+     * @param daemon make the executor threads daemon, so they do not keep the JVM alive (see
+     * {@link #setDaemon(boolean)})
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     * @throws IllegalArgumentException if {@code logsSize} is negative
+     */
+    public Scheduler(String name, int executors, int logsSize, boolean virtualThread, boolean daemon) {
+        if (executors < 1) {
+            throw new IllegalArgumentException("executors < 1");
+        }
         setLogSize(logsSize);
+        this.id = NEXT_ID.getAndIncrement();
         this.name = name == null ? getClass().getName() + "@" + hashCode() : name;
         this.virtualThread = virtualThread && Runtime.version().feature() >= 21 && ALLOW_VIRTUAL_THREADS;
         this.executors = new Executor[executors];
+        this.daemon = daemon;
     }
 
+    /**
+     * Creates (but does not start) the executor and thread for a slot.
+     *
+     * @param index the slot index
+     * @return the new executor
+     */
+    private Executor createExecutorTask(int index) {
+        Executor executorTask = new Executor(this, index) {
+            @Override
+            public void onCompleteExecution() {
+                // dispatch the queue atomically instead of an unconditional setTask(next),
+                // which could overwrite a task received in the meantime
+                dispatchQueuedTasks();
+                tryShutdownWhenAllTasksCompleted();
+            }
+        };
+        Thread executor;
+        if (virtualThread) {
+            executor = Thread.ofVirtual().unstarted(executorTask);
+        } else {
+            executor = new Thread(executorTask);
+            // explicit: otherwise the thread would inherit the daemon flag of whoever
+            // called start()/setExecutors() (or of the executor being replaced)
+            executor.setDaemon(daemon);
+        }
+
+        if (name == null) {
+            executor.setName("Scheduler " + executor.getId());
+        } else {
+            executor.setName(getExecutorName(index));
+        }
+        executorTask.setThread(executor);
+        return executorTask;
+    }
+
+    /**
+     * Creates and starts an executor in a slot, growing the slot array if needed.
+     *
+     * @param index the slot index
+     */
+    private void startExecutorAt(int index) {
+        ensureExecutorCapacity(index + 1);
+        Executor executorTask = createExecutorTask(index);
+        executors[index] = executorTask;
+        try {
+            executorTask.getThread().start();
+        } catch (RuntimeException | Error ex) {
+            // without this, a "ghost" executor would accept tasks and never run them
+            executors[index] = null;
+            throw ex;
+        }
+    }
+
+    /**
+     * Grows the slot array to at least {@code minCapacity} slots.
+     *
+     * @param minCapacity the minimum number of slots
+     */
+    private synchronized void ensureExecutorCapacity(int minCapacity) {
+        if (executors.length >= minCapacity) {
+            return;
+        }
+        executors = Arrays.copyOf(executors, minCapacity);
+    }
+
+    /**
+     * {@return the number of executors that accept tasks (not retiring or stopped)}
+     */
+    private synchronized int getActiveExecutorCount() {
+        int count = 0;
+        for (Executor executor : executors) {
+            if (executor != null && executor.isAcceptingTasks()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Single point where tasks are handed to executors. It is called every time
+     * something enters the queue (new task, re-queued interval, displaced task,
+     * retired executor, cancellation), so an idle executor never sits still while
+     * a task is waiting in the queue.
+     */
+    private synchronized void dispatchQueuedTasks() {
+        if (!started || isShutdown) {
+            return;
+        }
+        Task[] displaced = new Task[1];
+        int guard = tasks.size() + executors.length * 2 + 1;
+        while (!tasks.isEmpty() && guard-- > 0) {
+            Task head = tasks.getFirst();
+            Executor target = pickExecutorFor(head);
+            if (target == null) {
+                return;
+            }
+            tasks.removeFirst();
+            if (target.offerTask(head, displaced)) {
+                if (displaced[0] != null) {
+                    sortTask(displaced[0]);
+                }
+            } else {
+                // the executor started running between being picked and the offer
+                sortTask(head);
+            }
+        }
+    }
+
+    /**
+     * Prefers an idle executor; otherwise the executor whose waiting task is the
+     * least urgent (and less urgent than {@code task}).
+     *
+     * @param task the task to place
+     * @return the chosen executor, or {@code null} if none can take it
+     */
+    private Executor pickExecutorFor(Task task) {
+        Executor candidate = null;
+        Task candidateTask = null;
+        for (Executor ex : executors) {
+            if (ex == null || !ex.isAcceptingTasks() || ex.isInExecution()) {
+                continue;
+            }
+            Task current = ex.getTask();
+            if (current == null) {
+                return ex;
+            }
+            if (current != task && current.compareTo(task) > 0
+                    && (candidateTask == null || current.compareTo(candidateTask) > 0)) {
+                candidate = ex;
+                candidateTask = current;
+            }
+        }
+        return candidate;
+    }
+
+    /**
+     * {@return the index of the first empty slot, or -1}
+     */
+    private synchronized int findFreeExecutorSlot() {
+        for (int i = 0; i < executors.length; i++) {
+            if (executors[i] == null) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Starts the executor threads. Tasks scheduled before this call start running
+     * now.
+     *
+     * @throws RuntimeException if the scheduler is already running or has been
+     * shut down
+     */
     public void start() {
         synchronized (this) {
             if (isShutdown) {
                 throw new RuntimeException("Scheduler " + getName() + " has already been shut down");
             }
-            if (executors[0] != null) {
+            if (started) {
                 throw new RuntimeException("Scheduler " + getName() + " is already running");
             }
             for (int i = 0; i < executors.length; i++) {
-                Thread executor;
-                Executor executorTask = new Executor(i) {
-                    @Override
-                    public void onCompleteExecution() {
-                        getNextTask(this);
-                        tryShutdownWhenAllTasksCompleted();
-                    }
-                };
-                if (virtualThread) {
-                    executor = Thread.ofVirtual().unstarted(executorTask);
-                } else {
-                    executor = new Thread(executorTask);
-                }
-
-                if (name == null) {
-                    executor.setName("Scheduler " + executor.getId());
-                } else {
-                    executor.setName(getExecutorName(i));
-                }
-                executorTask.setThread(executor);
-                executor.start();
-                executors[i] = executorTask;
+                startExecutorAt(i);
             }
             started = true;
-            for (int i = 0; i < this.executors.length && !this.tasks.isEmpty(); i++) {
-                addToExecutorTask(this.tasks.removeFirst());
-            }
+            // inside the lock: a concurrent shutdown() would otherwise leave the entry forever
+            ALL_ALIVE_SCHEDULERS.add(this);
+            dispatchQueuedTasks();
         }
-        ALL_ALIVE_SCHEDULERS.add(this);
     }
 
+    /**
+     * Changes the number of executor threads. Before {@link #start()} it only sets
+     * the count. On a running scheduler:
+     * <ul>
+     * <li>growing starts new executors immediately;</li>
+     * <li>shrinking retires executors gracefully: a running task finishes first, and
+     * a task that was waiting on a retired executor goes back to the queue.</li>
+     * </ul>
+     *
+     * @param executors the new number of executors, at least 1
+     * @throws IllegalArgumentException if {@code executors} is less than 1
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public void setExecutors(int executors) {
+        if (executors < 1) {
+            throw new IllegalArgumentException("executors < 1");
+        }
+        synchronized (this) {
+            if (isShutdown) {
+                throw new RuntimeException("Scheduler " + getName() + " has been shut down and cannot resize executors");
+            }
+            if (!started) {
+                this.executors = new Executor[executors];
+                return;
+            }
+            int activeExecutors = getActiveExecutorCount();
+            if (executors == activeExecutors) {
+                return;
+            }
+            if (executors > activeExecutors) {
+                int needed = executors - activeExecutors;
+                while (needed > 0) {
+                    int slot = findFreeExecutorSlot();
+                    if (slot < 0) {
+                        slot = this.executors.length;
+                        ensureExecutorCapacity(slot + 1);
+                    }
+                    startExecutorAt(slot);
+                    needed--;
+                }
+                dispatchQueuedTasks();
+                return;
+            }
+            int toRetire = activeExecutors - executors;
+            for (int i = this.executors.length - 1; i >= 0 && toRetire > 0; i--) {
+                Executor executorTask = this.executors[i];
+                if (executorTask == null || !executorTask.isAcceptingTasks()) {
+                    continue;
+                }
+                // retire before detaching the task, so nothing is offered to it in between;
+                // dispatchQueuedTasks() below redistributes the queue
+                executorTask.retire();
+                Task pending = executorTask.detachTaskIfIdle();
+                if (pending != null) {
+                    sortTask(pending);
+                }
+                toRetire--;
+            }
+            dispatchQueuedTasks();
+        }
+    }
+
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param run the code to run
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task execute(Runnable run) {
         return schedule(null, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task execute(String name, Runnable run) {
         return schedule(name, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a callable as soon as an executor is free and waits for its result. The calling
+     * thread blocks until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param callable the code to run; its result is returned
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T execute(Callable<T> callable) throws Exception {
         return execute(null, callable, 0);
     }
 
+    /**
+     * Runs a callable as soon as an executor is free and waits for its result. The calling
+     * thread blocks until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param callable the code to run; its result is returned
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T execute(String name, Callable<T> callable) throws Exception {
         return execute(name, callable, 0);
     }
 
+    /**
+     * Runs a callable as soon as an executor is free and waits for its result. The calling
+     * thread blocks until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param callable the code to run; its result is returned
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T execute(Callable<T> callable, int priority) throws Exception {
         return execute(null, callable, priority);
     }
 
+    /**
+     * Runs a callable as soon as an executor is free and waits for its result. The calling
+     * thread blocks until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param callable the code to run; its result is returned
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T execute(String name, Callable<T> callable, int priority) throws Exception {
         return schedule(name, callable, 0, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Runs a callable once after a delay and waits for its result. The calling thread blocks
+     * until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param callable the code to run; its result is returned
+     * @param delay delay before the task runs, in milliseconds
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T schedule(Callable<T> callable, long delay) throws Exception {
         return schedule(null, callable, delay, 0);
     }
 
+    /**
+     * Runs a callable once after a delay and waits for its result. The calling thread blocks
+     * until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param callable the code to run; its result is returned
+     * @param delay delay before the task runs, in milliseconds
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T schedule(String name, Callable<T> callable, long delay) throws Exception {
         return schedule(name, callable, delay, 0);
     }
 
+    /**
+     * Runs a callable once after a delay and waits for its result. The calling thread blocks
+     * until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param callable the code to run; its result is returned
+     * @param delay delay before the task runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T schedule(Callable<T> callable, long delay, int priority) throws Exception {
         return schedule(null, callable, delay, priority);
     }
 
+    /**
+     * Runs a callable once after a delay and waits for its result. The calling thread blocks
+     * until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param callable the code to run; its result is returned
+     * @param delay delay before the task runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T schedule(String name, Callable<T> callable, long delay, int priority) throws Exception {
         return schedule(name, callable, delay, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Runs a callable once after a delay and waits for its result. The calling thread blocks
+     * until the callable finishes.
+     * <p>
+     * Do not call it from an executor thread of a single-executor scheduler: it would wait for itself.
+     *
+     * @param <T> the result type
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param callable the code to run; its result is returned
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the value returned by the callable
+     * @throws Exception the exception thrown by the callable;
+     * {@link java.util.concurrent.CancellationException} if the task was canceled (for
+     * example by a shutdown) before completing; {@link InterruptedException} if the
+     * calling thread was interrupted while waiting
+     */
     public <T> T schedule(String name, Callable<T> callable, long delay, TimeUnit timeUnit, int priority) throws Exception {
         Object[] response = new Object[1];
         Exception[] exceptions = new Exception[1];
@@ -201,363 +830,1134 @@ public class Scheduler {
             }
         }, delay, 0, timeUnit, priority);
 
-        task.setError(exceptions[0]);
         task.get();
+        // the callable's exception is rethrown here, after the task ran
+        if (exceptions[0] != null) {
+            throw exceptions[0];
+        }
         if (task.getError() != null) {
             throw task.getError();
+        }
+        if (!task.isCompleted()) {
+            throw new java.util.concurrent.CancellationException("Task " + task + " was canceled before completing");
         }
         return (T) response[0];
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param run the code to run
+     * @param delay delay before the task runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(Runnable run, long delay) {
         return schedule(null, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the task runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(String name, Runnable run, long delay) {
         return schedule(name, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param run the code to run
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(Runnable run, long delay, TimeUnit timeUnit) {
         return schedule(null, run, delay, 0, timeUnit, 0);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(String name, Runnable run, long delay, TimeUnit timeUnit) {
         return schedule(name, run, delay, 0, timeUnit, 0);
     }
 
+    /**
+     * Schedules a task with full control over its timing: it runs after {@code delay} and, if
+     * {@code interval} is greater than zero, repeats every {@code interval} until canceled.
+     * All other {@code schedule}, {@code execute} and {@code scheduleAtInterval} overloads
+     * delegate to this method.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}; 0 for a one-shot task
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(String name, Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
         return schedule(name, (Task t) -> {
             run.run();
         }, delay, interval, timeUnit, priority);
     }
 
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task execute(TaskRunnable run) {
         return schedule(null, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task execute(String name, TaskRunnable run) {
         return schedule(name, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task execute(TaskRunnable run, int priority) {
         return schedule(null, run, 0, 0, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task execute(String name, TaskRunnable run, int priority) {
         return schedule(name, run, 0, 0, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the task runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(TaskRunnable run, long delay) {
         return schedule(null, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the task runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(String name, TaskRunnable run, long delay) {
         return schedule(name, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(TaskRunnable run, long delay, TimeUnit timeUnit) {
         return schedule(null, run, delay, 0, timeUnit, 0);
     }
 
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(String name, TaskRunnable run, long delay, TimeUnit timeUnit) {
         return schedule(name, run, delay, 0, timeUnit, 0);
     }
 
+    /**
+     * Schedules a task with full control over its timing: it runs after {@code delay} and, if
+     * {@code interval} is greater than zero, repeats every {@code interval} until canceled.
+     * All other {@code schedule}, {@code execute} and {@code scheduleAtInterval} overloads
+     * delegate to this method.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}; 0 for a one-shot task
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
     public Task schedule(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
-        synchronized (this) {
-            if (this.isShutdown) {
-                throw new RuntimeException("Scheduler " + getName() + " has been shut down and cannot accept new tasks");
-            }
-            Task task = createUnscheduledTask(name, run, delay, interval, timeUnit, priority);
-            task.schedule();
-            return task;
-        }
-    }
-
-    protected synchronized void addTask(Task task) {
-        if(isShutdown){
+        // task.schedule() runs without holding the scheduler lock (the onTaskAdded
+        // listener must not run while holding it: deadlock risk)
+        if (this.isShutdown || this.closing) {
             throw new RuntimeException("Scheduler " + getName() + " has been shut down and cannot accept new tasks");
         }
-        if (!addToExecutorTask(task)) {
+        Task task = createUnscheduledTask(name, run, delay, interval, timeUnit, priority);
+        task.schedule();
+        return task;
+    }
 
+    /**
+     * Adds a task to the queue. Called by {@link Task#schedule()}.
+     *
+     * @param task the task to add
+     */
+    protected void addTask(Task task) {
+        addTask(task, task.getGeneration());
+    }
+
+    /**
+     * Adds a task to the queue, unless it was canceled or rescheduled since
+     * {@code generation}. A stale copy still waiting in the queue or on an executor
+     * is removed first, so the task is queued only once.
+     *
+     * @param task the task to add
+     * @param generation the generation returned by the {@link Task#schedule()} call
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    protected void addTask(Task task, long generation) {
+        synchronized (this) {
+            // canceled (or rescheduled again) before getting here
+            boolean current = !task.isCanceled() && task.isScheduled() && task.getGeneration() == generation;
+            if (current) {
+                // if an old copy is still queued or waiting on an executor, remove it; the
+                // task is queued only once
+                removeWaitingCopy(task);
+            }
+            if (isShutdown || closing) {
+                throw new RuntimeException("Scheduler " + getName() + " has been shut down and cannot accept new tasks");
+            }
+            if (!current) {
+                return;
+            }
+            // always enters through the queue and is dispatched atomically
             sortTask(task);
+            dispatchQueuedTasks();
         }
         onTaskAdded(task);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue.
+     *
+     * @param run the code to run
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(Runnable run) {
         return createUnscheduledTask(null, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue; the delay is counted from that moment.
+     *
+     * @param run the code to run
+     * @param delay delay before the task runs, in milliseconds
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(Runnable run, long delay) {
         return createUnscheduledTask(null, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(Runnable run, long delay, long interval) {
         return createUnscheduledTask(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(Runnable run, long delay, long interval, int priority) {
         return createUnscheduledTask(null, run, delay, interval, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, Runnable run) {
         return createUnscheduledTask(name, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue; the delay is counted from that moment.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the task runs, in milliseconds
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, Runnable run, long delay) {
         return createUnscheduledTask(name, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, Runnable run, long delay, long interval) {
         return createUnscheduledTask(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, Runnable run, long delay, long interval, int priority) {
         return createUnscheduledTask(name, run, delay, interval, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}; 0 for a one-shot task
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the new, unscheduled task
+     */
     public synchronized Task createUnscheduledTask(String name, Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
         return createUnscheduledTask(name, (Task t) -> {
             run.run();
         }, delay, interval, timeUnit, priority);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(TaskRunnable run) {
         return createUnscheduledTask(null, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue; the delay is counted from that moment.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the task runs, in milliseconds
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(TaskRunnable run, long delay) {
         return createUnscheduledTask(null, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(TaskRunnable run, long delay, long interval) {
         return createUnscheduledTask(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(TaskRunnable run, long delay, long interval, int priority) {
         return createUnscheduledTask(null, run, delay, interval, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, TaskRunnable run) {
         return createUnscheduledTask(name, run, 0, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a one-shot task without scheduling it. Call {@link Task#schedule()} to
+     * add it to the queue; the delay is counted from that moment.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the task runs, in milliseconds
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, TaskRunnable run, long delay) {
         return createUnscheduledTask(name, run, delay, 0, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, TaskRunnable run, long delay, long interval) {
         return createUnscheduledTask(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds; 0 for a one-shot task
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the new, unscheduled task
+     */
     public Task createUnscheduledTask(String name, TaskRunnable run, long delay, long interval, int priority) {
         return createUnscheduledTask(name, run, delay, interval, TimeUnit.MILLISECONDS, priority);
     }
 
+    /**
+     * Creates a task without scheduling it. Once scheduled with {@link Task#schedule()}, it runs after
+     * {@code delay} and then repeats every {@code interval} (if greater than zero).
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}; 0 for a one-shot task
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the new, unscheduled task
+     */
     public synchronized Task createUnscheduledTask(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
         long delayMili = TimeUnit.MILLISECONDS.convert(delay, timeUnit);
         long delayInterval = TimeUnit.MILLISECONDS.convert(interval, timeUnit);
         return new Task(taskId++, name, run, delayMili, delayInterval, this, priority);
     }
 
-    private synchronized boolean addToExecutorTask(Task task) {
-        if (!started) {
-            return false;
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(Runnable run, long delay, long interval, TimeUnit timeUnit) {
+        return schedule(null, run, delay, interval, timeUnit, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval, TimeUnit timeUnit) {
+        return schedule(name, run, delay, interval, timeUnit, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(Runnable run, long delay, long interval) {
+        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval) {
+        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after one interval.
+     *
+     * @param run the code to run
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(Runnable run, long interval) {
+        return schedule(null, run, interval, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens immediately.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, Runnable run, long interval) {
+        return schedule(name, run, 0, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param run the code to run
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task execute(Runnable run, int priority) {
+        return schedule(null, run, 0, 0, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task once, as soon as an executor is free.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task execute(String name, Runnable run, int priority) {
+        return schedule(name, run, 0, 0, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param run the code to run
+     * @param delay delay before the task runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task schedule(Runnable run, long delay, int priority) {
+        return schedule(null, run, delay, 0, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the task runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task schedule(String name, Runnable run, long delay, int priority) {
+        return schedule(name, run, delay, 0, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param run the code to run
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task schedule(Runnable run, long delay, TimeUnit timeUnit, int priority) {
+        return schedule(null, run, delay, 0, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task once after a delay.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the task runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task schedule(String name, Runnable run, long delay, TimeUnit timeUnit, int priority) {
+        return schedule(name, run, delay, 0, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
+        return schedule(null, run, delay, interval, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
+        return schedule(name, run, delay, interval, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(Runnable run, long delay, long interval, int priority) {
+        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval, int priority) {
+        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(Runnable run, int delay, int interval) {
+        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, Runnable run, long delay, int interval) {
+        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval, TimeUnit timeUnit) {
+        return schedule(null, run, delay, interval, timeUnit, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit) {
+        return schedule(name, run, delay, interval, timeUnit, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval) {
+        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval) {
+        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after one interval.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(TaskRunnable run, long interval) {
+        return schedule(null, run, interval, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens immediately.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, TaskRunnable run, long interval) {
+        return schedule(name, run, 0, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
+        return schedule(null, run, delay, interval, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between the start of consecutive runs, in {@code timeUnit}
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
+        return schedule(name, run, delay, interval, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval, int priority) {
+        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @param priority priority; when several tasks are due, higher values run first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval, int priority) {
+        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, priority);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(TaskRunnable run, int delay, int interval) {
+        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly, every {@code interval}, until it is canceled or the scheduler shuts down.
+     * The first run happens after {@code delay}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()}; may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between the start of consecutive runs, in milliseconds
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, int interval) {
+        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Cancels a task. Same as {@link Task#cancel()}.
+     *
+     * @param task the task to cancel, may be {@code null}
+     * @return {@code true} if the task was canceled
+     */
+    public boolean cancelTask(Task task) {
+        return task != null && task.cancel();
+    }
+
+    /**
+     * Called by {@link Task#cancel()} after marking the task as canceled. Removes it
+     * from the queue or from the executor holding it (without touching the other
+     * executors) and redistributes the queue. The listener and the automatic
+     * shutdown run outside the scheduler lock.
+     *
+     * @param task the canceled task
+     * @param generation the generation that was canceled
+     */
+    protected void removeCanceledTask(Task task, long generation) {
+        synchronized (this) {
+            // if the task was already rescheduled (new generation), the copy in the
+            // queue/executor belongs to the new schedule and must NOT be removed
+            if (task.getGeneration() == generation) {
+                removeWaitingCopy(task);
+            }
+            dispatchQueuedTasks();
         }
-        for (Executor executorTask : executors) {
-            Task t = executorTask.getTask();
-            if (executorTask.setTaskIfCan(task)) {
-                if (t != null) {
-                    this.tasks.add(t);
-                }
+        onTaskCanceled(task);
+        tryShutdownWhenAllTasksCompleted();
+    }
+
+    /**
+     * Removes and returns the first queued task WITHOUT handing it to an executor.
+     * The removed task will not run.
+     *
+     * @return the removed task, or {@code null} if the queue is empty
+     * @deprecated internal/debugging use only: the removed task is lost.
+     */
+    @Deprecated
+    public synchronized Task getNextTask() {
+        if (tasks.isEmpty()) {
+            return null;
+        }
+        return tasks.removeFirst();
+    }
+
+    /**
+     * Adds a task to the queue and re-sorts it with a single "now", so the
+     * comparator stays consistent.
+     *
+     * @param task the task to add
+     */
+    private void sortTask(Task task) {
+        tasks.add(task);
+        resortTasks();
+    }
+
+    /**
+     * Sorts the queue by keys computed once per task, so the comparator stays
+     * consistent even while the clock moves or fields change on another thread.
+     */
+    private void resortTasks() {
+        final long now = System.currentTimeMillis();
+        ArrayList<Task.SortKey> keys = new ArrayList<>(tasks.size());
+        for (Task t : tasks) {
+            keys.add(t.sortKey(now));
+        }
+        keys.sort(Task::compareKeys);
+        tasks.clear();
+        for (Task.SortKey k : keys) {
+            tasks.add(k.task);
+        }
+    }
+
+    /**
+     * Called by {@link Task#setDelay(long)} and {@link Task#setInterval(long)}.
+     * Re-positions the task in the queue and, if it was waiting on an executor,
+     * moves it back to the queue so dispatching recalculates the wait (otherwise the
+     * executor would keep sleeping for the old time).
+     *
+     * @param task the task whose timing changed
+     */
+    void onTaskTimingChanged(Task task) {
+        synchronized (this) {
+            if (isShutdown) {
+                return;
+            }
+            if (removeWaitingCopy(task)) {
+                sortTask(task);
+            }
+            dispatchQueuedTasks();
+        }
+    }
+
+    /**
+     * Removes the copy of the task that is queued or waiting on an executor (a run
+     * in progress is not touched). Must be called while holding the lock.
+     *
+     * @param task the task
+     * @return {@code true} if a copy was removed
+     */
+    private boolean removeWaitingCopy(Task task) {
+        if (tasks.remove(task)) {
+            return true;
+        }
+        for (Executor ex : executors) {
+            if (ex != null && ex.cancelTask(task)) {
                 return true;
             }
         }
         return false;
     }
 
-    public Task scheduleAtInterval(Runnable run, long delay, long interval, TimeUnit timeUnit) {
-        return schedule(null, run, delay, interval, timeUnit, 0);
+    /**
+     * Dispatches queued tasks to idle executors.
+     *
+     * @param executorTask the executor asking for work (not used: every idle
+     * executor is considered)
+     */
+    protected void getNextTask(Executor executorTask) {
+        dispatchQueuedTasks();
     }
 
-    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval, TimeUnit timeUnit) {
-        return schedule(name, run, delay, interval, timeUnit, 0);
+    /**
+     * Records a finished execution: updates the totals and the log, puts interval
+     * tasks back in the queue and notifies listeners. Called internally after each
+     * execution; application code should not need it.
+     *
+     * @param task the task that finished
+     */
+    public void completeTask(Task task) {
+        if (task != null) {
+            completeTask(task, task.isInterval(), task.getGeneration());
+        }
     }
 
-    public Task scheduleAtInterval(Runnable run, long delay, long interval) {
-        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval) {
-        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(Runnable run, long interval) {
-        return schedule(null, run, interval, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(String name, Runnable run, long interval) {
-        return schedule(name, run, 0, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task execute(Runnable run, int priority) {
-        return schedule(null, run, 0, 0, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task execute(String name, Runnable run, int priority) {
-        return schedule(name, run, 0, 0, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task schedule(Runnable run, long delay, int priority) {
-        return schedule(null, run, delay, 0, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task schedule(String name, Runnable run, long delay, int priority) {
-        return schedule(name, run, delay, 0, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task schedule(Runnable run, long delay, TimeUnit timeUnit, int priority) {
-        return schedule(null, run, delay, 0, timeUnit, priority);
-    }
-
-    public Task schedule(String name, Runnable run, long delay, TimeUnit timeUnit, int priority) {
-        return schedule(name, run, delay, 0, timeUnit, priority);
-    }
-
-    public Task scheduleAtInterval(Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
-        return schedule(null, run, delay, interval, timeUnit, priority);
-    }
-
-    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
-        return schedule(name, run, delay, interval, timeUnit, priority);
-    }
-
-    public Task scheduleAtInterval(Runnable run, long delay, long interval, int priority) {
-        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task scheduleAtInterval(String name, Runnable run, long delay, long interval, int priority) {
-        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task scheduleAtInterval(Runnable run, int delay, int interval) {
-        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(String name, Runnable run, long delay, int interval) {
-        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval, TimeUnit timeUnit) {
-        return schedule(null, run, delay, interval, timeUnit, 0);
-    }
-
-    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit) {
-        return schedule(name, run, delay, interval, timeUnit, 0);
-    }
-
-    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval) {
-        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval) {
-        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(TaskRunnable run, long interval) {
-        return schedule(null, run, interval, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(String name, TaskRunnable run, long interval) {
-        return schedule(name, run, 0, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
-        return schedule(null, run, delay, interval, timeUnit, priority);
-    }
-
-    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
-        return schedule(name, run, delay, interval, timeUnit, priority);
-    }
-
-    public Task scheduleAtInterval(TaskRunnable run, long delay, long interval, int priority) {
-        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, long interval, int priority) {
-        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, priority);
-    }
-
-    public Task scheduleAtInterval(TaskRunnable run, int delay, int interval) {
-        return schedule(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public Task scheduleAtInterval(String name, TaskRunnable run, long delay, int interval) {
-        return schedule(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
-    }
-
-    public synchronized boolean cancelTask(Task task) {
+    /**
+     * Records a finished execution.
+     *
+     * @param task the task that finished
+     * @param interval whether it was an interval task when the run started
+     * @param generation generation of the scheduled run that finished, or -1 for a
+     * manual run (which never re-queues)
+     */
+    void completeTask(Task task, boolean interval, long generation) {
         if (task == null) {
-            return false;
-        }
-        boolean t = tasks.remove(task);
-        if (!t) {
-            for (Executor ta : this.executors) {
-                if (ta != null) {
-                    if (ta.cancelTask(task)) {
-                        ta.setTask(getNextTask());
-                        t = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (t) {
-            onTaskCanceled(task);
-            tryShutdownWhenAllTasksCompleted();
-        }
-        return t;
-    }
-
-    public synchronized Task getNextTask() {
-        if (tasks.isEmpty()) {
-            return null;
-        }
-        Task next = tasks.removeFirst();
-        return next;
-    }
-
-    private int sortTask(Task task) {
-        int pos = Collections.binarySearch(tasks, task);
-        if (pos < 0) {
-            pos = -pos - 1;
-        }
-        tasks.add(pos, task);
-        Collections.sort(tasks);
-        return pos;
-    }
-
-    protected synchronized void getNextTask(Executor executorTask) {
-        if (isShutdown) {
             return;
         }
-        if (executorTask != null) {
-            executorTask.setTask(getNextTask());
-        }
-    }
-
-    public synchronized void completeTask(Task task) {
-        if (task.isInterval()) {
-            if (!task.isCanceled()) {
+        synchronized (this) {
+            totalTaskExecutionTime += task.getExecutionTime();
+            totalTasksCompleted++;
+            if (interval && generation >= 0 && task.getGeneration() == generation && task.isScheduled() && !task.isCanceled() && !isShutdown && !isQueuedOrWaiting(task)) {
                 sortTask(task);
+                dispatchQueuedTasks();
             }
+            addLogTask(task);
         }
-        addLogTask(task);
-
         onTaskCompleted(task);
     }
 
+    /**
+     * Avoids duplicating an interval task when {@link Task#execute()} is called
+     * manually (for example by {@code Service.forceExecute()}) while it is already
+     * queued or waiting on another executor. {@code completeTask} also requires
+     * {@link Task#isScheduled()}, so a manual run before {@code schedule()} does not
+     * sneak the task into the queue.
+     *
+     * @param task the task
+     * @return {@code true} if the task is queued or waiting on an executor
+     */
+    private boolean isQueuedOrWaiting(Task task) {
+        if (tasks.contains(task)) {
+            return true;
+        }
+        for (Executor ex : executors) {
+            if (ex != null && ex.getTask() == task && !ex.isInExecution()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Finds the executor that is running a task.
+     *
+     * @param task the task to look up
+     * @return the executor currently running {@code task}, or {@code null} if it is
+     * not running
+     */
     public synchronized Executor getExecutor(Task task) {
         for (Executor executor : this.executors) {
             if (executor != null && executor.isInExecution() && task.equals(executor.getTask())) {
@@ -567,6 +1967,12 @@ public class Scheduler {
         return null;
     }
 
+    /**
+     * Adds a finished task to the log of completed tasks (see
+     * {@link #setLogSize(int)}), dropping the oldest entries beyond the log size.
+     *
+     * @param task the task to add; {@code null} only trims the log
+     */
     public synchronized void addLogTask(Task task) {
         if (tasksCompleted != null && logSize > 0 && task != null) {
             tasksCompleted.add(task);
@@ -576,40 +1982,111 @@ public class Scheduler {
         }
     }
 
+    /**
+     * Hook called after every task execution that throws, after the task's
+     * {@link Task#onCatch(TaskException) onCatch} handler. Does nothing by default;
+     * override it in a subclass to log errors centrally.
+     *
+     * @param task the task that failed
+     * @param ex the exception it threw
+     */
     public void onError(Task task, Exception ex) {
 
     }
 
-    public synchronized boolean tryShutdownWhenAllTasksCompleted() {
-        if (shutdownOnCompleteAllTasks && !hasTasks() && !isShutdown) {
+    /**
+     * Shuts the scheduler down if {@link #setShutdownOnCompleteAllTasks(boolean)} is
+     * enabled and there are no tasks left. The decision is taken under the lock, but
+     * {@link #shutdown()} is called outside it (joining executors while holding the
+     * lock would deadlock with 2+ executors).
+     *
+     * @return {@code true} if the scheduler is (now) shut down
+     */
+    public boolean tryShutdownWhenAllTasksCompleted() {
+        boolean shouldShutdown;
+        synchronized (this) {
+            if (isShutdown) {
+                return true;
+            }
+            shouldShutdown = shutdownOnCompleteAllTasks && !hasTasks() && !closing;
+            if (shouldShutdown) {
+                closing = true; // deciding and blocking new tasks happen atomically
+            }
+        }
+        if (shouldShutdown) {
             shutdown();
             return true;
         }
-        return isShutdown;
+        return false;
     }
 
+    /**
+     * {@return {@code true} if any interval task is queued or held by an executor}
+     */
     public synchronized boolean hasTasksOnInterval() {
+        for (Executor ex : executors) {
+            if (ex != null) {
+                Task t = ex.getTask();
+                if (t != null && t.isInterval()) {
+                    return true;
+                }
+            }
+        }
         for (Task task : tasks) {
-            if (!task.isInterval()) {
+            if (task.isInterval()) {
                 return true;
             }
         }
         return false;
     }
 
+    /**
+     * {@return {@code true} if any task is queued or held by an executor}
+     */
     public synchronized boolean hasTasks() {
         return getTasksSize() > 0;
     }
 
-    public synchronized void onShutdown(Runnable runnable) {
-        this.onShutdown = runnable;
-        if (isShutdown) {
-            executeOnShutdown();
+    /**
+     * Sets a callback to run once when the shutdown completes, after the executors
+     * have stopped. Only one callback is kept; a new call replaces the previous
+     * one. If the shutdown has already completed, the callback runs immediately on
+     * the calling thread. It runs outside the scheduler lock; exceptions are
+     * printed and ignored.
+     *
+     * @param runnable the callback
+     */
+    public void onShutdown(Runnable runnable) {
+        boolean runNow;
+        synchronized (this) {
+            runNow = shutdownCompleted;
+            this.onShutdown = runNow ? null : runnable;
+        }
+        if (runNow) {
+            runShutdownCallback(runnable);
         }
     }
 
+    /**
+     * Marks the shutdown as completed and runs the {@link #onShutdown(Runnable)}
+     * callback once.
+     */
     private void executeOnShutdown() {
-        Runnable runnable = this.onShutdown;
+        Runnable runnable;
+        synchronized (this) {
+            shutdownCompleted = true;
+            runnable = this.onShutdown;
+            this.onShutdown = null;
+        }
+        runShutdownCallback(runnable);
+    }
+
+    /**
+     * Runs a shutdown callback, printing any exception.
+     *
+     * @param runnable the callback, may be {@code null}
+     */
+    private static void runShutdownCallback(Runnable runnable) {
         try {
             if (runnable != null) {
                 runnable.run();
@@ -619,45 +2096,99 @@ public class Scheduler {
         }
     }
 
+    /**
+     * Stops the scheduler. New tasks are rejected, tasks that are running finish
+     * normally, and tasks still queued or waiting are canceled (their
+     * {@link Task#get()} returns and listeners receive
+     * {@link TaskListener#onTaskCanceled(Task)}). Then the
+     * {@link #onShutdown(Runnable)} callback runs. Calling it again has no effect.
+     * <p>
+     * When called from a normal thread, it waits for the executor threads to end.
+     * When called from inside a task of this scheduler, it does not wait (an
+     * executor could be waiting for that very task), so it can safely be used in
+     * task code. The queue is canceled before waiting, and it never waits while
+     * holding the scheduler lock.
+     */
     public void shutdown() {
+        Executor[] executorsSnapshot;
         synchronized (this) {
             if (isShutdown) {
                 return;
             }
             isShutdown = true;
+            closing = true;
+            executorsSnapshot = this.executors.clone();
         }
         ALL_ALIVE_SCHEDULERS.remove(this);
-        synchronized (this) {
-            Executor current = getExecutorTaskByThread(Thread.currentThread());
-
-            for (Executor exec : executors) {
+        boolean calledFromExecutor = false;
+        for (Executor exec : executorsSnapshot) {
+            if (exec != null) {
+                if (exec.getThread() == Thread.currentThread()) {
+                    calledFromExecutor = true;
+                }
+                exec.shutdown();
+            }
+        }
+        cancelQueuedTasks();
+        // also skip join() if the current thread is running a task of this scheduler
+        // (manual execution): an executor may be waiting for that task to finish
+        if (!calledFromExecutor && !Task.currentThreadIsRunningTaskOf(this)) {
+            for (Executor exec : executorsSnapshot) {
                 if (exec != null) {
-                    exec.shutdown();
-                    if (current == null || !current.equals(exec)) {
-                        try {
-                            exec.getThread().join();
-                        } catch (InterruptedException ex) {
-                            ex.printStackTrace();
-                        }
+                    try {
+                        exec.getThread().join();
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        ex.printStackTrace();
                     }
                 }
             }
-            for (Task task : tasks) {
-                task.cancel();
-            }
         }
+        cancelQueuedTasks();
         executeOnShutdown();
-
     }
 
+    /**
+     * Empties the queue and cancels every task that was in it, outside the lock.
+     */
+    private void cancelQueuedTasks() {
+        List<Task> pending;
+        synchronized (this) {
+            pending = new ArrayList<>(tasks);
+            tasks.clear();
+        }
+        for (Task t : pending) {
+            t.cancel();
+        }
+    }
+
+    /**
+     * {@return the first queued task without removing it, or {@code null}}
+     */
+    private synchronized Task getFirstTask() {
+        if (!tasks.isEmpty()) {
+            return tasks.getFirst();
+        }
+        return null;
+    }
+
+    /**
+     * {@return {@code true} once {@link #shutdown()} has been called}
+     */
     public boolean isShutdown() {
         return isShutdown;
     }
-    
-    public boolean isStarted(){
+
+    /**
+     * {@return {@code true} once {@link #start()} has been called}
+     */
+    public boolean isStarted() {
         return started;
     }
 
+    /**
+     * {@return the number of one-shot tasks queued or held by an executor}
+     */
     public synchronized int getNotIntervalTasksSize() {
         int countTask = 0;
         for (Executor ex : executors) {
@@ -676,6 +2207,9 @@ public class Scheduler {
         return countTask;
     }
 
+    /**
+     * {@return the number of interval tasks queued or held by an executor}
+     */
     public synchronized int getIntervalTasksSize() {
         int countTask = 0;
         for (Executor ex : executors) {
@@ -694,6 +2228,10 @@ public class Scheduler {
         return countTask;
     }
 
+    /**
+     * {@return the number of tasks queued or held by an executor (waiting or
+     * running)}
+     */
     public synchronized int getTasksSize() {
         int countTask = 0;
         for (Executor ex : executors) {
@@ -704,10 +2242,18 @@ public class Scheduler {
         return tasks.size() + countTask;
     }
 
+    /**
+     * Describes each executor thread: priority, CPU time, state and id.
+     *
+     * @return one JSON object per executor thread
+     */
     public synchronized JsonArray toJsonThreadInfo() {
         Thread[] threads = getExecutors();
         JsonArray data = new JsonArray(threads.length);
         for (Thread thread : threads) {
+            if (thread == null) {
+                continue;
+            }
             JsonObject json = new JsonObject();
             json.addProperty("name", getName());
             json.addProperty("priority", thread.getPriority());
@@ -722,15 +2268,28 @@ public class Scheduler {
             }
             json.addProperty("status", status);
             json.addProperty("thread_id", thread.getId());
+            data.add(json);
         }
         return data;
     }
 
+    /**
+     * Serializes the whole scheduler state for debugging: id, name, flags, totals,
+     * the queue ({@code tasks}), every executor with its current task and stack
+     * trace ({@code executors}), and the log of completed tasks
+     * ({@code tasks_completed}, when {@link #getLogSize()} is greater than zero).
+     *
+     * @return a new JSON object
+     */
     public synchronized JsonObject toJson() {
         JsonObject data = new JsonObject();
+        data.addProperty("id", id);
         data.addProperty("name", name);
         data.addProperty("is_vritual_thread", isVirtualThread());
+        data.addProperty("is_daemon", isDaemon());
         data.addProperty("is_shut_down_on_complete_all_tasks", isShutdownOnCompleteAllTasks());
+        data.addProperty("total_task_execution_time", getTotalTaskExecutionTime());
+        data.addProperty("total_tasks_completed", getTotalTasksCompleted());
 
         JsonArray ts = new JsonArray(tasks.size());
         for (Task t : tasks) {
@@ -741,11 +2300,15 @@ public class Scheduler {
 
             executors = new JsonArray(this.executors.length);
             for (Executor executor : this.executors) {
+                if (executor == null) {
+                    continue;
+                }
                 JsonObject edata = new JsonObject();
                 edata.addProperty("id", executor.getThread().getId());
                 edata.addProperty("name", executor.getThread().getName());
                 edata.addProperty("is_running", started);
                 edata.addProperty("is_shutdown", isShutdown);
+                edata.addProperty("is_retiring", executor.isRetiring());
                 edata.addProperty("is_interrupted", executor.getThread().isInterrupted());
                 edata.addProperty("is_alive", executor.getThread().isAlive());
                 edata.addProperty("is_daemon", executor.getThread().isDaemon());
@@ -777,10 +2340,35 @@ public class Scheduler {
         return data;
     }
 
+    /**
+     * {@return the sum, in milliseconds, of the duration of every task execution}
+     */
+    public synchronized long getTotalTaskExecutionTime() {
+        return totalTaskExecutionTime;
+    }
+
+    /**
+     * {@return the total number of task executions. Each run of an interval task is
+     * counted.}
+     */
+    public synchronized long getTotalTasksCompleted() {
+        return totalTasksCompleted;
+    }
+
+    /**
+     * {@return how many completed tasks are kept in the log}
+     */
     public int getLogSize() {
         return logSize;
     }
 
+    /**
+     * Sets how many completed tasks are kept in the log shown by
+     * {@link #toJson()}. Older entries are dropped. 0 disables the log.
+     *
+     * @param logSize the log size, 0 or more
+     * @throws IllegalArgumentException if {@code logSize} is negative
+     */
     public synchronized void setLogSize(int logSize) {
         if (logSize < 0) {
             throw new IllegalArgumentException("logSize < 0");
@@ -790,44 +2378,109 @@ public class Scheduler {
         addLogTask(null);
     }
 
+    /**
+     * {@return {@code true} if the scheduler shuts itself down when it runs out of
+     * tasks}
+     */
     public boolean isShutdownOnCompleteAllTasks() {
         return shutdownOnCompleteAllTasks;
     }
 
+    /**
+     * Makes the scheduler shut itself down as soon as it has no tasks left (none
+     * queued, waiting or running). Interval tasks keep it alive until they are
+     * canceled.
+     *
+     * @param shutdownOnCompleteAllTasks {@code true} to enable
+     */
     public void setShutdownOnCompleteAllTasks(boolean shutdownOnCompleteAllTasks) {
         this.shutdownOnCompleteAllTasks = shutdownOnCompleteAllTasks;
     }
 
+    /**
+     * {@return {@code true} if the executors run on virtual threads}
+     */
     public boolean isVirtualThread() {
         return virtualThread;
     }
 
+    /**
+     * Sets whether the executor threads are daemon threads. Daemon threads do not
+     * keep the JVM alive: when only daemon threads are left, the JVM exits even if
+     * tasks are queued or running, without calling {@link #shutdown()}, the
+     * {@link #onShutdown(Runnable)} callback or the tasks' {@code finally} blocks.
+     * <p>
+     * Must be called before {@link #start()}, like {@link Thread#setDaemon(boolean)}.
+     * The flag also applies to executors added later by {@link #setExecutors(int)}.
+     * Virtual threads are always daemon.
+     *
+     * @param daemon {@code true} for daemon executor threads
+     * @throws IllegalStateException if the scheduler has already been started
+     */
+    public synchronized void setDaemon(boolean daemon) {
+        if (started) {
+            throw new IllegalStateException("Scheduler " + getName() + " is already running; setDaemon() must be called before start()");
+        }
+        this.daemon = daemon;
+    }
+
+    /**
+     * {@return {@code true} if the executor threads are (or will be) daemon threads;
+     * always {@code true} with virtual threads}
+     */
+    public boolean isDaemon() {
+        return virtualThread || daemon;
+    }
+
+    /**
+     * {@return {@code true} if the scheduler has at most one active executor}
+     */
     public boolean isSingleThread() {
-        return this.executors.length == 1;
+        return getActiveExecutorCount() <= 1;
     }
 
+    /**
+     * {@return {@code true} if the scheduler has more than one active executor}
+     */
     public boolean isMultiThread() {
-        return this.executors.length > 1;
+        return getActiveExecutorCount() > 1;
     }
 
+    /**
+     * {@return the executor threads (a new array; empty before {@link #start()})}
+     */
     public Thread[] getExecutors() {
         if (this.executors == null) {
             return new Thread[0];
         }
-        Thread[] t = new Thread[this.executors.length];
-        for (int i = 0; i < t.length; i++) {
-            Executor et = this.executors[i];
+        ArrayList<Thread> threads = new ArrayList<>(this.executors.length);
+        for (Executor et : this.executors) {
             if (et != null) {
-                t[i] = et.getThread();
+                threads.add(et.getThread());
             }
         }
-        return t;
+        return threads.toArray(Thread[]::new);
     }
 
+    /**
+     * {@return the scheduler name}
+     */
     public String getName() {
         return name;
     }
 
+    /**
+     * {@return a unique, incremental id assigned when the scheduler is created}
+     */
+    public long getId() {
+        return id;
+    }
+
+    /**
+     * Renames the scheduler and its executor threads.
+     *
+     * @param name the new name
+     */
     public synchronized void setName(String name) {
         this.name = name;
         int pos = 0;
@@ -838,6 +2491,10 @@ public class Scheduler {
         }
     }
 
+    /**
+     * {@return a snapshot of all tasks: first those held by executors (sorted by
+     * execution order), then the queue in execution order}
+     */
     public synchronized List<Task> getCopyTasks() {
         ArrayList tasks = new ArrayList(this.tasks.size() + this.executors.length);
         for (Executor ex : this.executors) {
@@ -853,12 +2510,25 @@ public class Scheduler {
         return tasks;
     }
 
+    /**
+     * Builds the thread name of an executor.
+     *
+     * @param index the executor index
+     * @return the thread name for an executor: the scheduler name when there is
+     * one executor, otherwise {@code name#[index]}
+     */
     public String getExecutorName(int index) {
         return this.executors.length == 1 ? name : name + "#[" + index + "]";
     }
 
+    /**
+     * Finds the executor that runs on a thread.
+     *
+     * @param thread the thread to look up
+     * @return the executor running on {@code thread}, or {@code null}
+     */
     protected Executor getExecutorTaskByThread(Thread thread) {
-        if (!started) {
+        if (!started || thread == null) {
             return null;
         }
         for (Executor ex : executors) {
@@ -869,14 +2539,58 @@ public class Scheduler {
         return null;
     }
 
-    public boolean isThreadExecutor(Thread thread) {
-        return getExecutorTaskByThread(Thread.currentThread()) != null;
+    /**
+     * Called by an executor when its thread ends. If it died unexpectedly (not by
+     * shutdown or retirement, for example an {@code OutOfMemoryError} outside the
+     * task code), the task it held goes back to the queue and a replacement
+     * executor is started in the same slot.
+     *
+     * @param executor the executor that ended
+     */
+    protected synchronized void onExecutorTerminated(Executor executor) {
+        if (executor == null) {
+            return;
+        }
+        int position = executor.getPosition();
+        boolean owned = position >= 0 && position < executors.length && executors[position] == executor;
+        if (owned) {
+            executors[position] = null;
+        }
+        // the executor died without shutdown/retirement (e.g. OutOfMemoryError outside
+        // the try blocks): its task goes back to the queue and a replacement executor
+        // is started in the same slot
+        if (owned && started && !isShutdown && !executor.isRetiring()) {
+            Task orphan = executor.getTask();
+            if (orphan != null && orphan.isScheduled() && !orphan.isCanceled() && !isQueuedOrWaiting(orphan)) {
+                sortTask(orphan);
+            }
+            startExecutorAt(position);
+            dispatchQueuedTasks();
+        }
     }
 
+    /**
+     * Checks whether a thread is an executor of this scheduler.
+     *
+     * @param thread the thread to check
+     * @return {@code true} if {@code thread} is an executor of this scheduler
+     */
+    public boolean isThreadExecutor(Thread thread) {
+        return getExecutorTaskByThread(thread) != null;
+    }
+
+    /**
+     * {@return {@code true} if the current thread is an executor of this scheduler}
+     */
     public boolean isCurrentThreadExecutor() {
         return isThreadExecutor(Thread.currentThread());
     }
 
+    /**
+     * Registers a listener for the lifecycle events of every task.
+     *
+     * @param listener the listener; {@code null} is ignored
+     */
     public synchronized void addTaskListener(TaskListener listener) {
         if (listener == null) {
             return;
@@ -884,6 +2598,12 @@ public class Scheduler {
         listeners.add(listener);
     }
 
+    /**
+     * Removes a listener.
+     *
+     * @param listener the listener to remove
+     * @return {@code true} if it was registered
+     */
     public synchronized boolean removeTaskListener(TaskListener listener) {
         if (listener == null) {
             return false;
@@ -891,10 +2611,16 @@ public class Scheduler {
         return listeners.remove(listener);
     }
 
+    /**
+     * {@return a copy of the registered listeners}
+     */
     public synchronized TaskListener[] getTaskListenersCopy() {
         return listeners.toArray(TaskListener[]::new);
     }
 
+    /**
+     * {@return a copy of the listeners, or {@code null} if there are none}
+     */
     private synchronized TaskListener[] getTaskListenersCopyOrNull() {
         if (listeners.isEmpty()) {
             return null;
@@ -902,65 +2628,144 @@ public class Scheduler {
         return listeners.toArray(TaskListener[]::new);
     }
 
+    /**
+     * Notifies listeners that a task is starting. Listener exceptions are printed
+     * and ignored.
+     *
+     * @param task the task
+     */
     protected void onTaskStarted(Task task) {
         TaskListener[] listeners = getTaskListenersCopyOrNull();
         if (listeners == null) {
             return;
         }
         for (TaskListener listener : listeners) {
-            listener.onTaskStarted(task);
+            try {
+                listener.onTaskStarted(task);
+            } catch (Throwable ex) {
+                // a failing listener must not break the scheduler
+                ex.printStackTrace();
+            }
         }
     }
 
+    /**
+     * Notifies listeners that a task finished an execution. Listener exceptions are
+     * printed and ignored.
+     *
+     * @param task the task
+     */
     protected void onTaskCompleted(Task task) {
         TaskListener[] listeners = getTaskListenersCopyOrNull();
         if (listeners == null) {
             return;
         }
         for (TaskListener listener : listeners) {
-            listener.onTaskCompleted(task);
+            try {
+                listener.onTaskCompleted(task);
+            } catch (Throwable ex) {
+                // a failing listener must not break the scheduler
+                ex.printStackTrace();
+            }
         }
     }
 
+    /**
+     * Notifies listeners that a task was canceled. Listener exceptions are printed
+     * and ignored.
+     *
+     * @param task the task
+     */
     protected void onTaskCanceled(Task task) {
         TaskListener[] listeners = getTaskListenersCopyOrNull();
         if (listeners == null) {
             return;
         }
         for (TaskListener listener : listeners) {
-            listener.onTaskCanceled(task);
+            try {
+                listener.onTaskCanceled(task);
+            } catch (Throwable ex) {
+                // a failing listener must not break the scheduler
+                ex.printStackTrace();
+            }
         }
     }
 
+    /**
+     * Notifies listeners that a task was added to the queue. Listener exceptions are
+     * printed and ignored.
+     *
+     * @param task the task
+     */
     protected void onTaskAdded(Task task) {
         TaskListener[] listeners = getTaskListenersCopyOrNull();
         if (listeners == null) {
             return;
         }
         for (TaskListener listener : listeners) {
-            listener.onTaskAdded(task);
+            try {
+                listener.onTaskAdded(task);
+            } catch (Throwable ex) {
+                // a failing listener must not break the scheduler
+                ex.printStackTrace();
+            }
         }
     }
-    
-    public String getTasks(){
+
+    /**
+     * {@return all tasks (see {@link #getCopyTasks()}) as a JSON array string, one
+     * task per line}
+     */
+    public String getTasks() {
         List<Task> tasks = getCopyTasks();
         StringBuilder str = new StringBuilder();
         str.append("[\n");
         boolean first = true;
         for (Task task : tasks) {
-            if(first){
+            if (first) {
                 first = false;
-            }else{
-               str.append(",\n"); 
+            } else {
+                str.append(",\n");
             }
             str.append(" ");
-            str.append(task.toJson()); 
+            str.append(task.toJson());
         }
         str.append("\n]");
         return str.toString();
     }
-    
-    public void printTask(){
+
+    /**
+     * Waits until every executor thread has ended, that is, until the scheduler is
+     * shut down. Called from an executor thread, it does not wait for itself.
+     *
+     * @throws InterruptedException if the calling thread is interrupted
+     */
+    public void join() throws InterruptedException {
+        join(0);
+    }
+
+    /**
+     * Waits for the executor threads to end, at most {@code timeout} milliseconds
+     * for each one.
+     *
+     * @param timeout maximum time to wait per executor, in milliseconds; 0 waits
+     * forever
+     * @throws InterruptedException if the calling thread is interrupted
+     */
+    public void join(long timeout) throws InterruptedException {
+        Thread[] executors = getExecutors();
+        for (int i = 0; i < executors.length; i++) {
+            // called from an executor thread, do not wait for itself
+            if (executors[i] != Thread.currentThread()) {
+                executors[i].join(timeout);
+            }
+        }
+    }
+
+    /**
+     * Prints {@link #getTasks()} to {@code System.out}.
+     */
+    public void printTask() {
         System.out.println(getTasks());
     }
 }

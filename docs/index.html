@@ -1,380 +1,351 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Scheduler is a lightweight Java task scheduling library with delays, intervals, priorities, listeners, and service abstractions." />
-  <title>Scheduler | Lightweight Java Task Scheduler</title>
-  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
-  <link rel="stylesheet" href="style.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scheduler: Java task scheduler documentation</title>
+  <meta name="description" content="Documentation for Scheduler, a small Java library to run tasks immediately, after a delay or at a fixed interval on platform or virtual threads.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&family=Overpass+Mono:wght@400;600&display=swap">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <a class="skip" href="#content">Skip to content</a>
+
   <header class="topbar">
-    <div class="wrap topbar-inner">
-      <div class="brand" aria-label="Scheduler">
-        <div class="brand-mark">S</div>
-        <div>
-          <div class="brand-title">Scheduler</div>
-          <div class="stat-note">Java task scheduling library</div>
-        </div>
-      </div>
-      <nav class="nav" aria-label="Primary">
-        <a href="#overview">Overview</a>
-        <a href="#getting-started">Getting Started</a>
-        <a href="#usage">Usage</a>
-        <a href="#api">API Reference</a>
-        <a href="#architecture">Architecture</a>
-      </nav>
-    </div>
+    <button class="menu-toggle" type="button" aria-controls="sidebar" aria-expanded="false">Menu</button>
+    <a class="brand" href="#top" aria-label="Scheduler, back to top">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="2.5"/>
+        <path d="M16 7v9l6 4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+        <circle cx="22" cy="20" r="2.6" class="brand-dot"/>
+      </svg>
+      Scheduler
+    </a>
+    <nav class="topbar-links" aria-label="External">
+      <a href="https://github.com/alexozekoski/Scheduler">GitHub</a>
+    </nav>
   </header>
 
-  <main>
-    <section class="wrap hero" id="overview">
-      <div class="hero-copy">
-        <div class="eyebrow"><span class="eyebrow-dot"></span> Java task scheduling library</div>
-        <h1>Scheduler for Java</h1>
-        <p class="subtitle">A small Java scheduler for immediate execution, delayed jobs, repeating tasks, listeners, logging, and service-style workers.</p>
-        <div class="actions">
-          <a class="btn btn-primary" href="#usage">View examples</a>
-          <a class="btn btn-secondary" href="#api">Browse API</a>
-        </div>
-        <div class="pill">Single or multi-executor scheduling with optional virtual threads</div>
-      </div>
-      <aside class="hero-side" aria-label="Quick overview">
-        <div class="mini-card">
-          <h3>What it does</h3>
-          <p>Runs tasks immediately, after a delay, or on an interval, while keeping execution predictable and easy to inspect.</p>
-        </div>
-        <div class="mini-card">
-          <h3>Quick links</h3>
-          <ul class="quick-links">
-            <li><a href="#usage">View examples</a></li>
-            <li><a href="#api">Browse API</a></li>
-          </ul>
-        </div>
-        <div class="mini-card">
-          <h3>Highlights</h3>
-          <p>Priorities, listeners, JSON debugging, optional virtual threads, and a `Service` abstraction for recurring jobs.</p>
-        </div>
-      </aside>
-    </section>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <nav aria-label="Documentation">
+        <p class="nav-group">Start</p>
+        <ul>
+          <li><a href="#top">Overview</a></li>
+          <li><a href="#install">Installation</a></li>
+          <li><a href="#quick-start">Quick start</a></li>
+        </ul>
+        <p class="nav-group">Concepts</p>
+        <ul>
+          <li><a href="#concepts">How it works</a></li>
+          <li><a href="#timing">Timing</a></li>
+          <li><a href="#priority">Order and priority</a></li>
+        </ul>
+        <p class="nav-group">Guides</p>
+        <ul>
+          <li><a href="#create">Creating a scheduler</a></li>
+          <li><a href="#running">Running tasks</a></li>
+          <li><a href="#tasks">Working with tasks</a></li>
+          <li><a href="#threads">Executors and threads</a></li>
+          <li><a href="#lifecycle">Lifecycle</a></li>
+          <li><a href="#listeners">Listeners</a></li>
+          <li><a href="#errors">Error handling</a></li>
+          <li><a href="#services">Services</a></li>
+          <li><a href="#debugging">Debugging</a></li>
+          <li><a href="#pitfalls">Pitfalls</a></li>
+        </ul>
+        <p class="nav-group">Reference</p>
+        <ul>
+          <li><a href="#api">API reference</a></li>
+          <li><a href="#api-scheduler">Scheduler</a></li>
+          <li><a href="#api-task">Task</a></li>
+          <li><a href="#api-service">Service</a></li>
+          <li><a href="#api-listeners">Listeners and callbacks</a></li>
+          <li><a href="#api-debugger">Debugger</a></li>
+          <li><a href="#build">Build, Javadoc and tests</a></li>
+        </ul>
+      </nav>
+    </aside>
 
-    <section class="wrap section" id="getting-started">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">Getting started</h2>
-          <p class="section-copy">
-            The library is designed to stay small and direct. Create a scheduler, start it, then schedule work using the overload that best fits your task.
-          </p>
-        </div>
-      </div>
+    <main id="content" class="content" tabindex="-1">
 
-      <div class="cards">
-        <article class="card">
-          <div class="feature-icon">01</div>
-          <h3>Create the scheduler</h3>
-          <p>Use `new Scheduler(...)` with a name, executor count, log size, or optional virtual thread support depending on your use case.</p>
-        </article>
-        <article class="card">
-          <div class="feature-icon">02</div>
-          <h3>Start execution</h3>
-          <p>Call `start()` before scheduling tasks so the executor threads begin processing the queue.</p>
-        </article>
-        <article class="card">
-          <div class="feature-icon">03</div>
-          <h3>Schedule work</h3>
-          <p>Use `execute(...)`, `schedule(...)`, `scheduleAtInterval(...)`, or `createUnscheduledTask(...)` depending on whether you want immediate or deferred control.</p>
-        </article>
-      </div>
-    </section>
+      <section class="hero" id="top" aria-labelledby="title">
+        <h1 id="title">Scheduler</h1>
+        <p class="lede">A small Java library that runs tasks now, after a delay or at a fixed interval, on one or more executor threads. It handles priorities, cancellation, listeners and graceful shutdown, and needs only Gson.</p>
 
-    <section class="wrap section" id="usage">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">Usage examples</h2>
-          <p class="section-copy">All examples from the README, formatted as clean Java code blocks.</p>
-        </div>
-      </div>
+        <figure class="timeline" aria-labelledby="timeline-caption">
+          <canvas id="timeline" role="img" aria-label="Animated timeline: queued tasks move toward a red now line and are picked up by two executors."></canvas>
+          <figcaption id="timeline-caption">
+            <span>A simulated run with two executors. Queued tasks travel toward <span class="now-key">now</span>; the first free executor picks them up. When two tasks are due together, the higher priority goes first.</span>
+            <button type="button" class="timeline-toggle" aria-pressed="false">Pause</button>
+          </figcaption>
+        </figure>
+      </section>
 
-      <div class="examples-grid">
-        <article class="example-card">
-          <h3>Create Scheduler</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Create Scheduler</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>public static void main(String[] args) {
+      <section id="install">
+        <h2>Installation</h2>
+        <p>Requires Java 17 or later. Virtual threads need Java 21; on older versions the scheduler falls back to platform threads. Gson 2.8.6 is included in <code>lib/</code> and is only used by the JSON debugging methods.</p>
+        <p>Build the project (NetBeans <em>Clean and Build</em>, or <code>ant jar</code>) and add both jars to your classpath:</p>
+<pre><code class="plain">dist/Scheduler.jar
+dist/lib/gson-2.8.6.jar</code></pre>
+        <table>
+          <thead><tr><th scope="col">Package</th><th scope="col">Contents</th></tr></thead>
+          <tbody>
+            <tr><td><code>github.alexozk.scheduler</code></td><td><code>Scheduler</code>, <code>Task</code>, listeners, <code>Debugger</code></td></tr>
+            <tr><td><code>github.alexozk.service</code></td><td><code>Service</code>, <code>ServiceListener</code></td></tr>
+          </tbody>
+        </table>
+      </section>
 
-        Scheduler scheduler = new Scheduler("Example"); 
-        scheduler.setLogSize(5);
-        scheduler.start();
+      <section id="quick-start">
+        <h2>Quick start</h2>
+<pre><code class="java">Scheduler scheduler = new Scheduler("Worker");
+scheduler.start();
 
-        scheduler.execute(() -&gt; {
-            System.out.println("Immediate");
-        });
+scheduler.execute(() -&gt; System.out.println("now"));
+scheduler.schedule(() -&gt; System.out.println("in 2 seconds"), 2000);
+scheduler.scheduleAtInterval(() -&gt; System.out.println("every second"), 1000);
 
-        scheduler.schedule(() -&gt; {
-            System.out.println("Delayed");
-        }, 2000);
+String value = scheduler.execute(() -&gt; "result"); // blocks until the result is ready
 
-        scheduler.scheduleAtInterval(() -&gt; {
-            System.out.println("Repeating");
-        }, 1000);
+scheduler.shutdown();</code></pre>
+      </section>
 
-        String result = scheduler.schedule(() -&gt; {
-            return "Callable result";
-        }, 1000);
+      <section id="concepts">
+        <h2>How it works</h2>
+        <dl class="terms">
+          <dt>Scheduler</dt>
+          <dd>Owns a queue of tasks and a set of executor threads. You can schedule tasks before <code>start()</code>; they wait until the executors start.</dd>
+          <dt>Executor</dt>
+          <dd>A worker thread that holds at most one task: it sleeps until the task is due, runs it, and takes the next one. With one executor (the default) tasks run strictly one at a time. With more, they run in parallel.</dd>
+          <dt>Task</dt>
+          <dd>A body plus its timing, priority, state and result. Every <code>execute</code>, <code>schedule</code> and <code>scheduleAtInterval</code> call returns the <code>Task</code>, except the <code>Callable</code> variants, which return the result.</dd>
+        </dl>
 
-        System.out.println(result);
-    }</code></pre>
-          </div>
-        </article>
+        <h3 id="timing">Timing</h3>
+        <p>The delay counts from the moment a task is scheduled. An interval task runs again <code>interval</code> milliseconds after the <em>start</em> of each run, until it is canceled or the scheduler shuts down. Delay and interval can be changed at any time and take effect immediately.</p>
 
-        <article class="example-card">
-          <h3>Multi-thread</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Multi-thread</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>Scheduler scheduler = new Scheduler("Example", 3); // Created with 3 threads executors</code></pre>
-          </div>
-        </article>
+        <h3 id="priority">Order and priority</h3>
+        <p>Tasks that are due always run before tasks that are not. Among due tasks, the most overdue runs first, with its lateness multiplied by a priority weight:</p>
+        <p class="formula"><span>weight</span> = 1 + ln(1 + priority)</p>
+        <p>On a tie the higher priority wins. The default priority is 0, and negative values count as 0 for the weight. In practice, priority decides who goes first when several tasks are waiting for a free executor.</p>
+      </section>
 
-        <article class="example-card">
-          <h3>Shutdown</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Shutdown</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>scheduler.shutdown();</code></pre>
-          </div>
-        </article>
+      <section id="create">
+        <h2>Creating a scheduler</h2>
+<pre><code class="java">new Scheduler();                    // default name, 1 executor
+new Scheduler("Worker");            // named
+new Scheduler("Worker", 4);         // 4 executors
+new Scheduler("Worker", 4, 20);     // keep 20 completed tasks for toJson()
+new Scheduler("Worker", true);      // virtual thread (Java 21+)
 
-        <article class="example-card">
-          <h3>Auto Shutdown</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Auto shutdown</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>scheduler.setShutdownOnCompleteAllTasks(true);</code></pre>
-          </div>
-        </article>
+// name, virtualThread, daemon
+new Scheduler("Worker", false, true);
 
-        <article class="example-card">
-          <h3>Virtual Thread (Java 21+)</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Virtual Thread</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>Scheduler scheduler = new Scheduler(true);
-scheduler.start();</code></pre>
-          </div>
-        </article>
+// name, executors, virtualThread, daemon
+new Scheduler("Worker", 4, false, true);
 
-        <article class="example-card">
-          <h3>Execute Immediately</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Execute Immediately</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>scheduler.execute(() -&gt; {
-    System.out.println("Run immediately");
-});
+// name, executors, logSize, virtualThread, daemon
+new Scheduler("Worker", 4, 0, false, true);</code></pre>
+        <table>
+          <thead><tr><th scope="col">Parameter</th><th scope="col">Default</th><th scope="col">Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>name</code></td><td><code>Scheduler@hash</code></td><td>Also names the executor threads: <code>name</code>, or <code>name#[i]</code> with several executors</td></tr>
+            <tr><td><code>executors</code></td><td>1</td><td>Number of executor threads, at least 1</td></tr>
+            <tr><td><code>logsSize</code></td><td>0</td><td>How many completed tasks <code>toJson()</code> keeps</td></tr>
+            <tr><td><code>virtualThread</code></td><td><code>false</code></td><td>Run on virtual threads (Java 21+, and <code>ALLOW_VIRTUAL_THREADS</code>)</td></tr>
+            <tr><td><code>daemon</code></td><td><code>false</code></td><td>Daemon executor threads; see <a href="#daemon">daemon threads</a></td></tr>
+          </tbody>
+        </table>
+      </section>
 
-//With name:
-scheduler.execute("my-task", () -&gt; {
-    System.out.println("Named task");
-});
+      <section id="running">
+        <h2>Running tasks</h2>
 
-//With priority:
-scheduler.execute(() -&gt; {
-    System.out.println("High priority");
-}, 10);</code></pre>
-          </div>
-        </article>
+        <h3 id="run-now">Run now</h3>
+<pre><code class="java">Task task = scheduler.execute(() -&gt; System.out.println("as soon as possible"));
 
-        <article class="example-card">
-          <h3>Schedule Repeating Task</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Schedule Interval</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>scheduler.scheduleAtInterval(() -&gt; {
-    System.out.println("Runs every second");
-}, 1000);
+scheduler.execute("named-task", () -&gt; work());   // with a name
+scheduler.execute(() -&gt; urgentWork(), 10);       // with a priority</code></pre>
 
-// With initial delay + interval:
-scheduler.scheduleAtInterval(() -&gt; {
-    System.out.println("Delayed + repeating");
-}, 2000, 1000);
+        <h3 id="run-later">Run once after a delay</h3>
+<pre><code class="java">scheduler.schedule(() -&gt; work(), 2000);                   // milliseconds
+scheduler.schedule(() -&gt; work(), 5, TimeUnit.SECONDS);    // TimeUnit
+scheduler.schedule("report", () -&gt; work(), 2000, 5);      // name, delay, priority</code></pre>
 
-// Using TimeUnit:
-scheduler.scheduleAtInterval(() -&gt; {
-    System.out.println("Interval with TimeUnit");
-}, 1, 2, TimeUnit.SECONDS);</code></pre>
-          </div>
-        </article>
+        <h3 id="run-repeat">Run repeatedly</h3>
+<pre><code class="java">// first run after 1 s, then every 1 s
+scheduler.scheduleAtInterval(() -&gt; tick(), 1000);
 
-        <article class="example-card">
-          <h3>Create Unscheduled Task</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Unscheduled Task</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>Task task = scheduler.createUnscheduledTask(() -&gt; {
-    System.out.println("Run with delay");
-}, delay);
+// first run now, then every 1 s
+scheduler.scheduleAtInterval(() -&gt; tick(), 0, 1000);
 
-// With initial delay + interval:
-Task task = scheduler.createUnscheduledTask(() -&gt; {
-    System.out.println("Delayed + repeating");
-}, 2000, 1000);
+// delay 1 s, interval 2 s
+scheduler.scheduleAtInterval(() -&gt; tick(), 1, 2, TimeUnit.SECONDS);</code></pre>
+        <p class="note"><code>scheduleAtInterval(run, interval)</code> waits one interval before the first run, but <code>scheduleAtInterval(name, run, interval)</code> runs the first time immediately. Pass an explicit delay to avoid surprises.</p>
 
-// Schedule task:
-task.schedule();</code></pre>
-          </div>
-        </article>
+        <h3 id="run-full">Full control</h3>
+        <p>Every method above delegates to this one. An interval of 0 makes a one-shot task.</p>
+<pre><code class="java">scheduler.schedule(name, runnable, delay, interval, timeUnit, priority);</code></pre>
 
-        <article class="example-card">
-          <h3>Tasks</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Tasks</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>Task task = scheduler.execute("my-task", () -&gt; {
-    System.out.println("Named task");
-});
+        <h3 id="callables">Callables: wait for a result</h3>
+        <p>The <code>Callable</code> variants block the calling thread and return the value, or throw the callable's exception. If the task is canceled first (for example by a shutdown) they throw <code>CancellationException</code>.</p>
+<pre><code class="java">String html = scheduler.execute(() -&gt; download(url));
+Integer total = scheduler.schedule(() -&gt; count(), 500);           // after 500 ms
+Report report = scheduler.execute("report", () -&gt; build(), 10);   // name and priority</code></pre>
+        <p class="note">Any lambda that returns a value matches these blocking overloads. See <a href="#pitfalls">pitfalls</a> for how to schedule it without waiting.</p>
 
-task.get(); // wait indefinitely
-
-task.get(5000); // wait with timeout (ms)
-
-task.get(5, TimeUnit.SECONDS);
-
-// Cancel task
-task.cancel();
-
-// Debug (JSON)
-task.toJson();
-
-// Async finally
-task.onFinally(() -&gt; {
-    task.schedule();
-});
-
-// Async catch error
-task.onCatch((Exception ex) -&gt; {
-    ex.printStackTrace();
-});</code></pre>
-          </div>
-        </article>
-
-        <article class="example-card">
-          <h3>Task Listeners</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Task Listeners</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>Scheduler scheduler = new Scheduler();
-
-scheduler.addTaskListener(new TaskListener() {
-    @Override
-    public void onTaskStarted(Task task) {
-        System.out.println("STARTED " + task);
+        <h3 id="self">Tasks that see themselves</h3>
+        <p>A <code>TaskRunnable</code> receives its own <code>Task</code>, so it can inspect or stop itself:</p>
+<pre><code class="java">scheduler.scheduleAtInterval((Task self) -&gt; {
+    poll();
+    if (self.getExecutions() &gt;= 10) {
+        self.cancel();   // the current run finishes, no more runs
     }
+}, 1000);</code></pre>
 
+        <h3 id="unscheduled">Unscheduled tasks</h3>
+        <p>Create a task now and schedule it later. The delay counts from <code>schedule()</code>.</p>
+<pre><code class="java">// name, body, delay, interval
+Task task = scheduler.createUnscheduledTask("cleanup", () -&gt; cleanup(), 2000, 1000);
+// ...
+task.schedule();</code></pre>
+      </section>
+
+      <section id="tasks">
+        <h2>Working with tasks</h2>
+
+        <h3 id="waiting">Waiting</h3>
+<pre><code class="java">task.get();                        // wait without a limit
+task.get(5000);                    // wait up to 5 s, returns silently on timeout
+task.get(5, TimeUnit.SECONDS);
+task.getSkippingInterrupted();     // prints InterruptedException instead of throwing
+
+boolean done = task.isCompleted(); // check after a timed get()</code></pre>
+        <p><code>get()</code> returns when the task completes, is canceled or the scheduler shuts down. For an interval task it returns after the next run.</p>
+
+        <h3 id="callbacks">Callbacks</h3>
+<pre><code class="java">scheduler.schedule(() -&gt; work(), 1000)
+        .onCatch(ex -&gt; log.error("failed", ex))       // after a failed run
+        .onFinally(() -&gt; System.out.println("done"));   // after every run</code></pre>
+        <ul>
+          <li>Callbacks run on the thread that executed the task, after the run, outside any lock.</li>
+          <li>Each task keeps one of each; a new call replaces the previous one.</li>
+          <li>If the task has already completed, the callback runs immediately.</li>
+          <li><code>onFinally</code> is not called when a task is canceled before running.</li>
+        </ul>
+
+        <h3 id="cancel">Cancel and reschedule</h3>
+<pre><code class="java">task.cancel();     // false if not scheduled, already done, or a running one-shot task
+task.schedule();   // a canceled or completed task can be scheduled again</code></pre>
+        <p>Interval tasks can be canceled at any moment, also from inside their own body: the current run finishes and there are no more runs.</p>
+
+        <h3 id="retime">Change timing on the fly</h3>
+<pre><code class="java">task.setInterval(500);   // immediate, also for a run that is already waiting
+task.setDelay(0);        // run now, if it has not run yet
+task.setName("renamed");</code></pre>
+
+        <h3 id="state">State</h3>
+        <table>
+          <thead><tr><th scope="col">Method</th><th scope="col">Returns</th></tr></thead>
+          <tbody>
+            <tr><td><code>isScheduled()</code></td><td>Scheduled and not yet canceled or finished</td></tr>
+            <tr><td><code>isInExcution()</code></td><td>The body is running now</td></tr>
+            <tr><td><code>isCompleted()</code></td><td>A one-shot task finished; interval tasks never complete</td></tr>
+            <tr><td><code>isCanceled()</code></td><td>Canceled, explicitly or by a shutdown</td></tr>
+            <tr><td><code>getExecutions()</code></td><td>Number of runs, including manual ones</td></tr>
+            <tr><td><code>getExecutionTime()</code></td><td>Duration of the last run in ms, or -1</td></tr>
+            <tr><td><code>getError()</code></td><td>Exception of the last run, or <code>null</code></td></tr>
+            <tr><td><code>getDelaySystemTime()</code></td><td>Milliseconds until the next run; negative means overdue</td></tr>
+          </tbody>
+        </table>
+
+        <h3 id="manual">Manual execution</h3>
+        <p><code>task.execute()</code> runs the task right away on the calling thread. It does not change when the next scheduled run happens and never puts the task back in the queue.</p>
+      </section>
+
+      <section id="threads">
+        <h2>Executors and threads</h2>
+
+        <h3 id="multi">Several executors</h3>
+<pre><code class="java">Scheduler pool = new Scheduler("Pool", 4);   // up to 4 tasks in parallel
+
+pool.setExecutors(8);   // grow: new executors start immediately
+pool.setExecutors(2);   // shrink gracefully: running tasks finish first</code></pre>
+
+        <h3 id="virtual">Virtual threads</h3>
+<pre><code class="java">Scheduler scheduler = new Scheduler(true);   // or new Scheduler("Name", 4, true)
+scheduler.isVirtualThread();                 // false on Java &lt; 21 or when disabled
+
+Scheduler.ALLOW_VIRTUAL_THREADS = false;     // global switch, read at construction</code></pre>
+
+        <h3 id="daemon">Daemon threads</h3>
+        <p>Daemon executors do not keep the JVM alive. Call <code>setDaemon</code> before <code>start()</code>. Virtual threads are always daemon.</p>
+<pre><code class="java">Scheduler scheduler = new Scheduler("Background", 2);
+scheduler.setDaemon(true);
+scheduler.start();</code></pre>
+        <p class="warn">When only daemon threads remain, the JVM exits even with tasks queued or running. <code>shutdown()</code>, the <code>onShutdown</code> callback and the tasks' <code>finally</code> blocks are not called. Use daemon executors only for work that can be abandoned.</p>
+        <p>By default executors are non-daemon, whichever thread calls <code>start()</code>.</p>
+
+        <h3 id="finding">Finding executors</h3>
+<pre><code class="java">Thread[] threads = scheduler.getExecutors();
+scheduler.isCurrentThreadExecutor();
+Scheduler owner = Scheduler.getSchedulerByCurrentThread();</code></pre>
+      </section>
+
+      <section id="lifecycle">
+        <h2>Lifecycle</h2>
+<pre><code class="java">scheduler.start();
+scheduler.onShutdown(() -&gt; System.out.println("stopped"));
+scheduler.shutdown();
+scheduler.join();   // wait for the executor threads to end</code></pre>
+        <p>What <code>shutdown()</code> does, in order:</p>
+        <ol class="steps">
+          <li>Rejects new tasks.</li>
+          <li>Lets running tasks finish.</li>
+          <li>Cancels tasks still queued or waiting; their <code>get()</code> returns and listeners receive <code>onTaskCanceled</code>.</li>
+          <li>Waits for the executor threads, unless it was called from inside a task of the same scheduler. That makes it safe to call from task code.</li>
+          <li>Runs the <code>onShutdown</code> callback once.</li>
+        </ol>
+        <p>Calling it again has no effect. To stop automatically once nothing is left to do:</p>
+<pre><code class="java">// interval tasks keep it alive until they are canceled
+scheduler.setShutdownOnCompleteAllTasks(true);</code></pre>
+      </section>
+
+      <section id="listeners">
+        <h2>Listeners</h2>
+<pre><code class="java">scheduler.addTaskListener(new TaskListenerAdapter() {
     @Override
     public void onTaskCompleted(Task task) {
-        System.out.println("COMPLETED " + task);
-    }
-
-    @Override
-    public void onTaskCanceled(Task task) {
-        System.out.println("CANCELED " + task);
-    }
-
-    @Override
-    public void onTaskAdded(Task task) {
-        System.out.println("ADDED " + task);
-    }
-});
-
-scheduler.addTaskListener(new TaskListenerAdapter() {
-    @Override
-    public void onTaskAdded(Task task) {
-        System.out.println("ADDED 2" + task);
+        System.out.println(task + " took " + task.getExecutionTime() + " ms");
     }
 });</code></pre>
-          </div>
-        </article>
-      </div>
-    </section>
+        <p><code>TaskListener</code> has four events: <code>onTaskAdded</code>, <code>onTaskStarted</code>, <code>onTaskCompleted</code> and <code>onTaskCanceled</code>. Extend <code>TaskListenerAdapter</code> to override only what you need. Listeners never run while the scheduler lock is held, and an exception from a listener is printed and ignored. Started and completed run on the executing thread for every run, so keep them fast.</p>
+      </section>
 
-    <section class="wrap section" id="service">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">Service abstraction</h2>
-          <p class="section-copy">
-            The README also includes service-specific examples, reproduced below in the same simple style.
-          </p>
-        </div>
-      </div>
+      <section id="errors">
+        <h2>Error handling</h2>
+        <p>A task that throws never kills its executor. The exception (errors are wrapped in <code>ExecutionException</code>) is stored in <code>task.getError()</code>, passed to <code>task.onCatch(...)</code> or printed when there is no handler, and then passed to the scheduler's <code>onError</code> hook:</p>
+<pre><code class="java">Scheduler scheduler = new Scheduler("Worker") {
+    @Override
+    public void onError(Task task, Exception ex) {
+        log.error("Task " + task + " failed", ex);
+    }
+};</code></pre>
+      </section>
 
-      <div class="examples-grid">
-        <article class="example-card">
-          <h3>Creating a Service</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Creating a Service</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>public class MyService extends Service&lt;String&gt; {
+      <section id="services">
+        <h2>Services</h2>
+        <p><code>Service&lt;T&gt;</code> is a single-executor scheduler for a recurring background job. <code>startup()</code> runs once, about 2 seconds after the service is created (or right after <code>start()</code>, if later). When it finishes, even with an exception, <code>execute()</code> runs every <code>interval</code> milliseconds. Exceptions are printed and never stop the loop.</p>
+<pre><code class="java">public class Heartbeat extends Service&lt;Long&gt; {
 
-    public MyService() {
-        super("MyService", 1000);
+    private long beats;
+
+    public Heartbeat() {
+        super("Heartbeat", 1000);   // also (name, interval, virtualThread[, daemon])
     }
 
     @Override
@@ -384,345 +355,520 @@ scheduler.addTaskListener(new TaskListenerAdapter() {
 
     @Override
     protected void execute() {
-        System.out.println("Running task");
+        executeValue(++beats);      // publish a value to the listeners
     }
 }
-// Start Service
-MyService service = new MyService();
+
+Heartbeat service = new Heartbeat();
+service.addEventListener(new ServiceListenerAdapter&lt;Long&gt;() {
+    @Override
+    public void executeValue(Long value) {
+        System.out.println("beat " + value);
+    }
+});
 service.start();
 
-// Stop Service
-service.shutdown();
+service.setInterval(2000);     // immediate
+service.forceExecute();        // run execute() now and wait
+service.forceExecuteAsync();   // run execute() soon, without waiting
+service.shutdown();</code></pre>
+        <p><code>forceExecute()</code> cannot be called from inside <code>execute()</code>, because it would wait for itself; use <code>forceExecuteAsync()</code> there. <code>afterExecute</code> listeners are only called when <code>execute()</code> returns normally. A service is a <code>Scheduler</code> too, so you can schedule other tasks on it; they share its thread.</p>
+      </section>
 
-// Interval Control
-service.setInterval(2000);</code></pre>
-          </div>
-        </article>
+      <section id="debugging">
+        <h2>Debugging</h2>
+<pre><code class="java">scheduler.setLogSize(20);               // keep the last 20 completed tasks
+JsonObject state = scheduler.toJson();  // queue, executors, stacks, totals, log
+JsonArray threads = scheduler.toJsonThreadInfo();  // CPU and state per executor
 
-        <article class="example-card">
-          <h3>Service Manual Execution</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Service Manual Execution</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>// Synchronous
-service.forceExecute(); 
+scheduler.getTotalTasksCompleted();     // each run of an interval task counts
+scheduler.getTotalTaskExecutionTime();  // total ms spent running tasks
+scheduler.getTasksSize();               // queued + held by executors
 
-service.forceExecute(5000); // wait up to 5s
+List&lt;ThreadInfo&gt; deadlocked = Debugger.getDeadLockInfo();  // null if none
+List&lt;ThreadInfo&gt; all = Debugger.getAllThreadsInfo(true);   // all threads</code></pre>
+      </section>
 
-// Asynchronous
-service.forceExecuteAsync();</code></pre>
-          </div>
-        </article>
+      <section id="pitfalls">
+        <h2>Pitfalls</h2>
+        <h3 id="pitfall-callable">A lambda that returns a value blocks</h3>
+        <p>Java picks the <code>Callable</code> overload for any lambda that returns a value, or that only throws. So this waits one second and returns the result instead of a <code>Task</code>:</p>
+<pre><code class="java">Object result = scheduler.schedule(() -&gt; compute(), 1000);   // blocks
 
-        <article class="example-card">
-          <h3>Service Listeners</h3>
-          <div class="codebox">
-            <div class="codebar">
-              <div class="codebar-left" aria-hidden="true">
-                <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-                <span class="code-title">Service Listeners</span>
-              </div>
-              <div class="code-lang">Java</div>
-            </div>
-            <pre><code>service.getListeners().add(new ServiceListener() {
-    @Override
-    public void beforeExecute() {
-        System.out.println("Before execution");
-    }
+// block body or cast: returns the Task right away
+Task t1 = scheduler.schedule(() -&gt; { compute(); }, 1000);
+Task t2 = scheduler.schedule((Runnable) () -&gt; compute(), 1000);</code></pre>
 
-    @Override
-    public void afterExecute() {
-        System.out.println("After execution");
-    }
-});</code></pre>
-          </div>
-        </article>
-      </div>
+        <h3 id="pitfall-wait">Waiting from an executor thread</h3>
+        <p>Do not wait for a task from an executor of the same scheduler. With one executor, <code>get()</code> and the blocking <code>Callable</code> methods throw <code>RejectedExecutionException</code>, because the executor would wait for itself. With several executors it works but prints a warning; set <code>Scheduler.SHOW_WARNINGS = false</code> to silence it.</p>
 
-      <div style="height:18px"></div>
-      <div class="callout">
-        <div class="callout-inner">
-          <div>
-            <h2>Implementation note</h2>
-            <p>
-              In the current source, the `Service` constructor schedules `startup()` after a short delay before the recurring main task begins.
-              If you build on top of it, that timing is worth keeping in mind when you expect immediate initialization.
-            </p>
-          </div>
-          <div class="pill">Startup is scheduled automatically</div>
-        </div>
-      </div>
-    </section>
+        <h3 id="pitfall-other">Also worth knowing</h3>
+        <ul>
+          <li>A one-shot task that is already running cannot be canceled. An interval task can.</li>
+          <li><code>get(timeout)</code> returns silently on timeout; check <code>isCompleted()</code>.</li>
+          <li>Daemon executors can be stopped mid-task when the JVM exits.</li>
+        </ul>
+      </section>
 
-    <section class="wrap section" id="api">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">API reference</h2>
-          <p class="section-copy">
-            This section documents the public surface of the main classes in the repository. It includes the methods exposed by `Scheduler`, `Task`, `Service`, and the listener/helper interfaces.
-          </p>
-        </div>
-      </div>
+      <section id="api" class="api">
+        <h2>API reference</h2>
+        <p>The main public members, grouped by purpose. Every member is documented in the Javadoc of its class.</p>
+        <label class="api-filter">
+          <span>Filter members</span>
+          <input type="search" id="api-filter" placeholder="e.g. cancel, interval, json" autocomplete="off">
+        </label>
+        <p class="api-empty" id="api-empty" hidden>No members match. Try a shorter word.</p>
 
-      <div class="api-grid">
-        <article class="api-card">
-          <h3>`Scheduler`</h3>
-          <p class="api-intro">Core scheduler entry point used to create, queue, execute, inspect, and manage tasks.</p>
-          <ul class="api-list">
-            <li>`start()`</li>
-            <li>`execute(...)` overloads for `Runnable`, `Callable<T>`, and `TaskRunnable`</li>
-            <li>`schedule(...)` overloads for delayed work</li>
-            <li>`scheduleAtInterval(...)` overloads for repeating work</li>
-            <li>`createUnscheduledTask(...)` overloads for deferred scheduling</li>
-            <li>`cancelTask(Task)`</li>
-            <li>`shutdown()`</li>
-            <li>`onShutdown(Runnable)`</li>
-            <li>`setLogSize(int)`, `getLogSize()`</li>
-            <li>`setShutdownOnCompleteAllTasks(boolean)`, `isShutdownOnCompleteAllTasks()`</li>
-            <li>`addTaskListener(TaskListener)`, `removeTaskListener(TaskListener)`, `getTaskListenersCopy()`</li>
-            <li>`getCopyTasks()`, `getTasksSize()`, `getIntervalTasksSize()`, `getNotIntervalTasksSize()`</li>
-            <li>`toJson()`, `toJsonThreadInfo()`</li>
-            <li>`getSchedulerByCurrentThread()`, `getSchedulerByThread(Thread)`</li>
-            <li>`isSingleThread()`, `isMultiThread()`, `isVirtualThread()`, `isShutdown()`</li>
-            <li>`getExecutors()`, `getExecutor(Task)`, `isThreadExecutor(Thread)`, `isCurrentThreadExecutor()`</li>
-            <li>`getName()`, `setName(String)`, `getExecutorName(int)`</li>
-            <li>`hasTasks()`, `hasTasksOnInterval()`, `tryShutdownWhenAllTasksCompleted()`</li>
-          </ul>
-        </article>
+        <h3 id="api-scheduler">Scheduler</h3>
+        <p class="api-intro">Queue and executor threads. <code>github.alexozk.scheduler.Scheduler</code></p>
+        <table class="ref">
+          <thead><tr><th scope="col">Member</th><th scope="col">Description</th></tr></thead>
+          <tbody>
+            <tr class="group"><th colspan="2" scope="rowgroup">Create and run</th></tr>
+            <tr><td><code>Scheduler(name, executors, logsSize, virtualThread, daemon)</code></td><td>Full constructor; shorter overloads use the defaults above</td></tr>
+            <tr><td><code>start()</code></td><td>Start the executors; throws if already started or shut down</td></tr>
+            <tr><td><code>shutdown()</code></td><td>Stop: finish running tasks, cancel the rest, wait, run the callback</td></tr>
+            <tr><td><code>onShutdown(Runnable)</code></td><td>Callback run once after the shutdown completes</td></tr>
+            <tr><td><code>setShutdownOnCompleteAllTasks(boolean)</code></td><td>Shut down automatically when no tasks are left</td></tr>
+            <tr><td><code>join()</code>, <code>join(long)</code></td><td>Wait for the executor threads to end</td></tr>
+            <tr><td><code>isStarted()</code>, <code>isShutdown()</code></td><td>Lifecycle state</td></tr>
+            <tr class="group"><th colspan="2" scope="rowgroup">Schedule tasks</th></tr>
+            <tr><td><code>execute(run[, priority])</code></td><td>Run once, as soon as possible; returns the <code>Task</code></td></tr>
+            <tr><td><code>schedule(run, delay[, timeUnit][, priority])</code></td><td>Run once after a delay</td></tr>
+            <tr><td><code>scheduleAtInterval(run, [delay,] interval[, timeUnit][, priority])</code></td><td>Run repeatedly until canceled</td></tr>
+            <tr><td><code>schedule(name, run, delay, interval, timeUnit, priority)</code></td><td>Full control; all overloads delegate here</td></tr>
+            <tr><td><code>execute(Callable)</code>, <code>schedule(Callable, delay)</code></td><td>Block and return the callable's result</td></tr>
+            <tr><td><code>createUnscheduledTask(run, [delay, interval, priority])</code></td><td>Create a task; start it later with <code>Task.schedule()</code></td></tr>
+            <tr><td><code>cancelTask(Task)</code></td><td>Same as <code>task.cancel()</code></td></tr>
+            <tr class="group"><th colspan="2" scope="rowgroup">Threads</th></tr>
+            <tr><td><code>setExecutors(int)</code></td><td>Grow or shrink the executor pool, also while running</td></tr>
+            <tr><td><code>setDaemon(boolean)</code>, <code>isDaemon()</code></td><td>Daemon executor threads; set before <code>start()</code></td></tr>
+            <tr><td><code>isVirtualThread()</code>, <code>isSingleThread()</code>, <code>isMultiThread()</code></td><td>Thread configuration</td></tr>
+            <tr><td><code>getExecutors()</code>, <code>getExecutor(Task)</code></td><td>Executor threads; the executor running a task</td></tr>
+            <tr><td><code>isThreadExecutor(Thread)</code>, <code>isCurrentThreadExecutor()</code></td><td>Whether a thread belongs to this scheduler</td></tr>
+            <tr><td><code>getSchedulerByThread(Thread)</code>, <code>getSchedulerByCurrentThread()</code></td><td>Static: find the scheduler that owns a thread</td></tr>
+            <tr><td><code>SHOW_WARNINGS</code>, <code>ALLOW_VIRTUAL_THREADS</code>, <code>ALL_ALIVE_SCHEDULERS</code></td><td>Static switches and the list of running schedulers</td></tr>
+            <tr class="group"><th colspan="2" scope="rowgroup">Events and inspection</th></tr>
+            <tr><td><code>addTaskListener(TaskListener)</code>, <code>removeTaskListener(TaskListener)</code></td><td>Task lifecycle events</td></tr>
+            <tr><td><code>onError(Task, Exception)</code></td><td>Override to handle every task error in one place</td></tr>
+            <tr><td><code>getTasksSize()</code>, <code>getIntervalTasksSize()</code>, <code>getNotIntervalTasksSize()</code>, <code>hasTasks()</code>, <code>hasTasksOnInterval()</code></td><td>Counts of queued and held tasks</td></tr>
+            <tr><td><code>getCopyTasks()</code>, <code>getTasks()</code>, <code>printTask()</code></td><td>Snapshot of all tasks (list, JSON string, printed)</td></tr>
+            <tr><td><code>getTotalTasksCompleted()</code>, <code>getTotalTaskExecutionTime()</code></td><td>Run count and total running time</td></tr>
+            <tr><td><code>toJson()</code>, <code>toJsonThreadInfo()</code>, <code>setLogSize(int)</code></td><td>JSON debugging output and completed-task log</td></tr>
+            <tr><td><code>getId()</code>, <code>getName()</code>, <code>setName(String)</code></td><td>Identity; renaming also renames the threads</td></tr>
+          </tbody>
+        </table>
 
-        <article class="api-card">
-          <h3>`Task`</h3>
-          <p class="api-intro">Represents a scheduled unit of work with timing, state, result tracking, and lifecycle hooks.</p>
-          <ul class="api-list">
-            <li>`execute()`</li>
-            <li>`schedule()`</li>
-            <li>`cancel()`</li>
-            <li>`get()` and timed overloads</li>
-            <li>`getSkippingInterrupted()`</li>
-            <li>`onFinally(Runnable)`</li>
-            <li>`onCatch(TaskException)`</li>
-            <li>`getDelay()`, `setDelay(long)`, `getDelayInMillis()`</li>
-            <li>`getInterval()`, `setInterval(long)`</li>
-            <li>`getStart()`</li>
-            <li>`getExecutions()`</li>
-            <li>`getName()`, `setName(String)`</li>
-            <li>`getPriority()`</li>
-            <li>`getId()`</li>
-            <li>`getExecutionTime()`</li>
-            <li>`getError()`</li>
-            <li>`isCompleted()`, `isCanceled()`, `isInterval()`, `isInExcution()`</li>
-            <li>`getDelaySystemTime()` and the overload that accepts a start time</li>
-            <li>`toJson()` and `toString()`</li>
-          </ul>
-        </article>
+        <h3 id="api-task">Task</h3>
+        <p class="api-intro">A scheduled unit of work. <code>github.alexozk.scheduler.Task</code></p>
+        <table class="ref">
+          <thead><tr><th scope="col">Member</th><th scope="col">Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>schedule()</code></td><td>Add to the queue; the delay counts from now. Throws if already scheduled</td></tr>
+            <tr><td><code>cancel()</code></td><td>Stop future runs; returns <code>false</code> for a running one-shot task</td></tr>
+            <tr><td><code>execute()</code></td><td>Run now on the calling thread, outside the schedule</td></tr>
+            <tr><td><code>get()</code>, <code>get(long)</code>, <code>get(long, TimeUnit)</code></td><td>Wait for completion, cancellation, shutdown or the next interval run</td></tr>
+            <tr><td><code>getSkippingInterrupted([long])</code></td><td>Like <code>get</code>, prints interruptions; returns the task</td></tr>
+            <tr><td><code>onCatch(TaskException)</code></td><td>Handler for failed runs; returns the task</td></tr>
+            <tr><td><code>onFinally(Runnable)</code></td><td>Callback after every run; returns the task</td></tr>
+            <tr><td><code>setDelay(long)</code>, <code>setInterval(long)</code></td><td>Change timing; immediate</td></tr>
+            <tr><td><code>getDelay()</code>, <code>getInterval()</code>, <code>getStart()</code>, <code>getDelaySystemTime()</code></td><td>Timing; time left until the next run</td></tr>
+            <tr><td><code>isScheduled()</code>, <code>isInExcution()</code>, <code>isCompleted()</code>, <code>isCanceled()</code>, <code>isInterval()</code></td><td>State</td></tr>
+            <tr><td><code>isExecutingInCurrentThread()</code></td><td>Whether the calling thread is running this task</td></tr>
+            <tr><td><code>getExecutions()</code>, <code>getExecutionTime()</code>, <code>getError()</code></td><td>Results of the runs so far</td></tr>
+            <tr><td><code>getId()</code>, <code>getName()</code>, <code>setName(String)</code>, <code>getPriority()</code></td><td>Identity and priority</td></tr>
+            <tr><td><code>toJson()</code>, <code>toString()</code></td><td>Debugging output</td></tr>
+          </tbody>
+        </table>
 
-        <article class="api-card">
-          <h3>`Service`</h3>
-          <p class="api-intro">Abstract scheduled service layer for recurring background jobs.</p>
-          <ul class="api-list">
-            <li>Constructors with `name`, `interval`, and optional virtual thread support</li>
-            <li>Abstract hooks: `startup()` and `execute()`</li>
-            <li>`shutdown()`</li>
-            <li>`setInterval(long)` and `getInterval()`</li>
-            <li>`forceExecute()`</li>
-            <li>`forceExecute(long)`</li>
-            <li>`forceExecuteAsync()`</li>
-            <li>`getMainTask()`</li>
-            <li>`getListeners()`</li>
-            <li>Protected hooks: `beforeExecute()`, `afterExecute()`, `executeValue(T)`</li>
-          </ul>
-        </article>
+        <h3 id="api-service">Service</h3>
+        <p class="api-intro">Recurring background job on one executor. <code>github.alexozk.service.Service&lt;T&gt;</code></p>
+        <table class="ref">
+          <thead><tr><th scope="col">Member</th><th scope="col">Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>Service(name, interval[, virtualThread[, daemon]])</code></td><td>Interval in milliseconds</td></tr>
+            <tr><td><code>startup()</code></td><td>Abstract: runs once before the loop</td></tr>
+            <tr><td><code>execute()</code></td><td>Abstract: the recurring job</td></tr>
+            <tr><td><code>setInterval(long)</code>, <code>getInterval()</code></td><td>Time between runs</td></tr>
+            <tr><td><code>forceExecute([timeout])</code></td><td>Run <code>execute()</code> now and wait</td></tr>
+            <tr><td><code>forceExecuteAsync()</code></td><td>Run <code>execute()</code> soon, without waiting</td></tr>
+            <tr><td><code>executeValue(T)</code></td><td>Publish a value to the listeners</td></tr>
+            <tr><td><code>beforeExecute()</code>, <code>afterExecute()</code></td><td>Protected hooks around each run; notify listeners</td></tr>
+            <tr><td><code>addEventListener(ServiceListener)</code>, <code>removeEventListener(ServiceListener)</code>, <code>getListeners()</code></td><td>Service listeners</td></tr>
+            <tr><td><code>getMainTask()</code>, <code>shutdown()</code></td><td>The loop task; stop the service</td></tr>
+          </tbody>
+        </table>
 
-        <article class="api-card">
-          <h3>Listener and helper interfaces</h3>
-          <p class="api-intro">These interfaces are used to react to task and service lifecycle events.</p>
-          <ul class="api-list">
-            <li>`TaskListener`: `onTaskStarted`, `onTaskCompleted`, `onTaskCanceled`, `onTaskAdded`</li>
-            <li>`TaskRunnable`: `run(Task task)`</li>
-            <li>`TaskException`: `run(Exception exception)`</li>
-            <li>`ServiceListener`: `beforeExecute`, `afterExecute`, `executeValue(T value)`</li>
-          </ul>
-        </article>
-      </div>
-    </section>
+        <h3 id="api-listeners">Listeners and callbacks</h3>
+        <table class="ref">
+          <thead><tr><th scope="col">Type</th><th scope="col">Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>TaskListener</code>, <code>TaskListenerAdapter</code></td><td><code>onTaskAdded</code>, <code>onTaskStarted</code>, <code>onTaskCompleted</code>, <code>onTaskCanceled</code></td></tr>
+            <tr><td><code>TaskRunnable</code></td><td>Task body that receives its own <code>Task</code></td></tr>
+            <tr><td><code>TaskException</code></td><td>Error handler for <code>Task.onCatch</code></td></tr>
+            <tr><td><code>ServiceListener&lt;T&gt;</code>, <code>ServiceListenerAdapter&lt;T&gt;</code></td><td><code>beforeExecute</code>, <code>afterExecute</code>, <code>executeValue</code></td></tr>
+          </tbody>
+        </table>
 
-    <section class="wrap section" id="architecture">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">Architecture notes</h2>
-          <p class="section-copy">
-            The implementation is intentionally simple to keep task ordering predictable while still allowing multiple executor threads when requested.
-          </p>
-        </div>
-      </div>
+        <h3 id="api-debugger">Debugger</h3>
+        <p class="api-intro">Thread inspection helpers. <code>github.alexozk.scheduler.Debugger</code></p>
+        <table class="ref">
+          <thead><tr><th scope="col">Member</th><th scope="col">Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>getDeadLockInfo()</code></td><td>Snapshots of deadlocked threads, or <code>null</code></td></tr>
+            <tr><td><code>getAllThreadsInfo(boolean)</code></td><td>Snapshot of every JVM thread, optionally with stacks</td></tr>
+            <tr><td><code>getThreadInfo(Thread|long, boolean)</code></td><td>Snapshot of one thread: state, CPU time, locks</td></tr>
+            <tr><td><code>getStackTracer(...)</code>, <code>printStackTrace(...)</code></td><td>Capture or print stack traces of threads and exceptions</td></tr>
+            <tr><td><code>getThreadById(long)</code></td><td>Find a live thread</td></tr>
+            <tr><td><code>ThreadInfo</code>, <code>StackTracerCode</code></td><td>Serializable snapshot classes with <code>toJson()</code></td></tr>
+          </tbody>
+        </table>
+      </section>
 
-      <div class="timeline">
-        <div class="timeline-item">
-          <div class="timeline-dot"></div>
-          <div>
-            <h3>Task queueing</h3>
-            <p>Tasks are stored, ordered, and dispatched based on delay, interval timing, and priority.</p>
-          </div>
-        </div>
-        <div class="timeline-item">
-          <div class="timeline-dot"></div>
-          <div>
-            <h3>Executor management</h3>
-            <p>Executors process tasks sequentially, which keeps execution predictable and makes it easier to reason about background work.</p>
-          </div>
-        </div>
-        <div class="timeline-item">
-          <div class="timeline-dot"></div>
-          <div>
-            <h3>Observability</h3>
-            <p>Listeners, logging, and JSON serialization provide visibility into scheduler state during development and debugging.</p>
-          </div>
-        </div>
-      </div>
-    </section>
+      <section id="build">
+        <h2>Build, Javadoc and tests</h2>
+<pre><code class="plain"># Build (NetBeans "Clean and Build", or)
+ant jar
 
-    <section class="wrap section">
-      <div class="callout">
-        <div class="callout-inner">
-          <div>
-            <h2>Ready for GitHub Pages</h2>
-            <p>
-              This page is fully static and self-contained. It can be published directly from `docs/index.html` as a GitHub Pages site.
-            </p>
-          </div>
-          <a class="btn btn-primary" href="#overview">Back to top</a>
-        </div>
-      </div>
-    </section>
-  </main>
+# Javadoc
+javadoc -d api -cp lib/gson-2.8.6.jar -sourcepath src -subpackages github.alexozk
 
-  <footer class="footer">
-    <div class="wrap footer-grid">
-      <div>Scheduler documentation page</div>
-      <div>Static HTML - English - GitHub-ready</div>
-    </div>
-  </footer>
+# Tests
+javac -cp lib/gson-2.8.6.jar -d out $(find src test -name "*.java")
+java -cp lib/gson-2.8.6.jar:out github.alexozk.scheduler.RunAllTests                 # every test
+java -cp lib/gson-2.8.6.jar:out github.alexozk.scheduler.RunAllTests daemon shutdown # only matching names</code></pre>
+        <p>On Windows, use <code>;</code> instead of <code>:</code> in the classpath. In NetBeans, open <em>Test Packages &gt; github.alexozk.scheduler</em>, right-click <code>RunAllTests.java</code> and choose <em>Run File</em>.</p>
+        <p>Each <code>*Test</code> class in <code>test/</code> is a standalone program in the same package as the class it tests. <code>RunAllTests</code> runs each one in its own JVM with a timeout and reports its position, what is running and whether it passed, with the error when it did not. Use <code>-v</code> to see every test's output and <code>-t SECONDS</code> to change the timeout.</p>
+      </section>
+
+      <footer class="footer">
+        <p>Scheduler by <a href="https://github.com/alexozekoski">alexozekoski</a>. Source on <a href="https://github.com/alexozekoski/Scheduler">GitHub</a>.</p>
+      </footer>
+    </main>
+
+    <aside class="toc" aria-label="On this page">
+      <p class="toc-title">On this page</p>
+      <ul id="toc-list"></ul>
+    </aside>
+  </div>
+
   <script>
-    (() => {
-      const keywords = [
-        'abstract','assert','boolean','break','byte','case','catch','char','class','const','continue','default',
-        'do','double','else','enum','extends','final','finally','float','for','goto','if','implements','import',
-        'instanceof','int','interface','long','native','new','package','private','protected','public','return',
-        'short','static','strictfp','super','switch','synchronized','this','throw','throws','transient','try',
-        'void','volatile','while','var','record','sealed','non-sealed','permits','true','false','null'
-      ];
-      const types = new Set(['Scheduler', 'Task', 'Service', 'TaskListener', 'TaskListenerAdapter', 'ServiceListener', 'TaskRunnable', 'TaskException', 'String', 'Exception', 'TimeUnit', 'System', 'MyService']);
-      const multiOps = ['==', '!=', '<=', '>=', '&&', '||', '->', '++', '--'];
-      const singleOps = new Set(['=', '!', '<', '>', '+', '-', '*', '/', '%', '&', '|', '^', '~', '?', ':', ';', ',', '.', '(', ')', '{', '}', '[', ']']);
+  (function () {
+    "use strict";
 
-      const escapeHtml = (value) => value
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
+    /* ---------- Java syntax highlighting ---------- */
+    var KW = /^(abstract|boolean|break|case|catch|class|continue|default|do|double|else|extends|false|final|finally|for|if|implements|import|instanceof|int|interface|long|new|null|package|private|protected|public|return|static|super|switch|synchronized|this|throw|throws|true|try|void|volatile|while|var)$/;
+    function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+    function highlight(src) {
+      var re = /(\/\/[^\n]*)|("(?:\\.|[^"\\])*")|(@[A-Za-z]+)|(\b\d[\d_]*L?\b)|([A-Za-z_][A-Za-z0-9_]*)|([\s\S])/g;
+      var out = "", m;
+      while ((m = re.exec(src))) {
+        if (m[1]) out += '<span class="t-com">' + esc(m[1]) + "</span>";
+        else if (m[2]) out += '<span class="t-str">' + esc(m[2]) + "</span>";
+        else if (m[3]) out += '<span class="t-ann">' + esc(m[3]) + "</span>";
+        else if (m[4]) out += '<span class="t-num">' + m[4] + "</span>";
+        else if (m[5]) {
+          if (KW.test(m[5])) out += '<span class="t-kw">' + m[5] + "</span>";
+          else if (/^[A-Z]/.test(m[5])) out += '<span class="t-type">' + m[5] + "</span>";
+          else out += m[5];
+        } else out += esc(m[6]);
+      }
+      return out;
+    }
+    document.querySelectorAll("pre code.java").forEach(function (el) {
+      el.innerHTML = highlight(el.textContent);
+    });
 
-      const wrap = (cls, text) => `<span class="${cls}">${escapeHtml(text)}</span>`;
-
-      const tokenize = (line) => {
-        let html = '';
-        let i = 0;
-
-        const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
-        const isIdentPart = (ch) => /[A-Za-z0-9_$-]/.test(ch);
-
-        while (i < line.length) {
-          if (line[i] === '/' && line[i + 1] === '/') {
-            html += wrap('tok-com', line.slice(i));
-            break;
-          }
-
-          if (line[i] === '"' || line[i] === '\'') {
-            const quote = line[i];
-            let j = i + 1;
-            while (j < line.length) {
-              if (line[j] === '\\') {
-                j += 2;
-                continue;
-              }
-              if (line[j] === quote) {
-                j++;
-                break;
-              }
-              j++;
-            }
-            html += wrap('tok-str', line.slice(i, j));
-            i = j;
-            continue;
-          }
-
-          if (line[i] === '@') {
-            let j = i + 1;
-            while (j < line.length && isIdentPart(line[j])) j++;
-            html += wrap('tok-ann', line.slice(i, j));
-            i = j;
-            continue;
-          }
-
-          const op = multiOps.find((token) => line.startsWith(token, i));
-          if (op) {
-            html += wrap('tok-op', op);
-            i += op.length;
-            continue;
-          }
-
-          if (singleOps.has(line[i])) {
-            html += wrap('tok-op', line[i]);
-            i++;
-            continue;
-          }
-
-          if (/\d/.test(line[i])) {
-            let j = i + 1;
-            while (j < line.length && /[\d_]/.test(line[j])) j++;
-            html += wrap('tok-num', line.slice(i, j));
-            i = j;
-            continue;
-          }
-
-          if (isIdentStart(line[i])) {
-            let j = i + 1;
-            while (j < line.length && isIdentPart(line[j])) j++;
-            const word = line.slice(i, j);
-            const prev = line.slice(0, i).trimEnd();
-            const next = line.slice(j).trimStart();
-            if (keywords.includes(word)) {
-              html += wrap('tok-kw', word);
-            } else if (types.has(word)) {
-              html += wrap('tok-type', word);
-            } else if (next.startsWith('(')) {
-              html += wrap('tok-fn', word);
-            } else if (prev.endsWith('new')) {
-              html += wrap('tok-kw', word);
-            } else {
-              html += escapeHtml(word);
-            }
-            i = j;
-            continue;
-          }
-
-          html += escapeHtml(line[i]);
-          i++;
-        }
-
-        return html;
-      };
-
-      document.querySelectorAll('.codebox pre code').forEach((block) => {
-        const lines = block.textContent.replace(/\r\n/g, '\n').split('\n');
-        block.innerHTML = lines.map((line) => tokenize(line)).join('\n');
+    /* ---------- copy buttons ---------- */
+    document.querySelectorAll("pre").forEach(function (pre) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "copy";
+      btn.textContent = "Copy";
+      btn.addEventListener("click", function () {
+        var text = pre.querySelector("code").textContent;
+        var done = function () {
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+        };
+        if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, function () {});
       });
-    })();
+      pre.appendChild(btn);
+    });
+
+    /* ---------- mobile menu ---------- */
+    var toggle = document.querySelector(".menu-toggle");
+    var sidebar = document.getElementById("sidebar");
+    toggle.addEventListener("click", function () {
+      var open = sidebar.classList.toggle("open");
+      toggle.setAttribute("aria-expanded", String(open));
+    });
+    sidebar.addEventListener("click", function (e) {
+      if (e.target.tagName === "A") {
+        sidebar.classList.remove("open");
+        toggle.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    /* ---------- on this page + scroll spy ---------- */
+    var sections = Array.prototype.slice.call(document.querySelectorAll(".content > section[id]"));
+    var tocList = document.getElementById("toc-list");
+    var navLinks = Array.prototype.slice.call(document.querySelectorAll(".sidebar a"));
+    function buildToc(section) {
+      tocList.innerHTML = "";
+      section.querySelectorAll("h3[id]").forEach(function (h) {
+        var li = document.createElement("li");
+        var a = document.createElement("a");
+        a.href = "#" + h.id;
+        a.textContent = h.textContent;
+        li.appendChild(a);
+        tocList.appendChild(li);
+      });
+      document.querySelector(".toc").classList.toggle("empty", !tocList.children.length);
+    }
+    var current = null;
+    function spy() {
+      var y = window.scrollY + Math.min(260, window.innerHeight * 0.3), active = sections[0];
+      sections.forEach(function (s) { if (s.offsetTop <= y) active = s; });
+      var heads = active.querySelectorAll("h3[id]"), sub = null;
+      heads.forEach(function (h) { if (h.offsetTop <= y) sub = h; });
+      if (active !== current) { current = active; buildToc(active); }
+      var key = sub ? sub.id : active.id;
+      navLinks.forEach(function (a) {
+        var id = a.getAttribute("href").slice(1);
+        var on = id === key || (id === active.id && !navLinks.some(function (b) { return b.getAttribute("href") === "#" + key; }));
+        a.classList.toggle("active", on);
+        if (on) a.setAttribute("aria-current", "location"); else a.removeAttribute("aria-current");
+      });
+      tocList.querySelectorAll("a").forEach(function (a) {
+        a.classList.toggle("active", sub && a.getAttribute("href") === "#" + sub.id);
+      });
+    }
+    window.addEventListener("scroll", spy, { passive: true });
+    window.addEventListener("resize", spy);
+    spy();
+
+    /* ---------- API filter ---------- */
+    var filter = document.getElementById("api-filter");
+    var empty = document.getElementById("api-empty");
+    filter.addEventListener("input", function () {
+      var q = filter.value.trim().toLowerCase(), shown = 0;
+      document.querySelectorAll(".ref tbody tr:not(.group)").forEach(function (tr) {
+        var hit = !q || tr.textContent.toLowerCase().indexOf(q) >= 0;
+        tr.hidden = !hit;
+        if (hit) shown++;
+      });
+      document.querySelectorAll(".ref tbody tr.group").forEach(function (g) {
+        var n = g.nextElementSibling, any = false;
+        while (n && !n.classList.contains("group")) { if (!n.hidden) any = true; n = n.nextElementSibling; }
+        g.hidden = !any;
+      });
+      document.querySelectorAll(".ref").forEach(function (t) {
+        var any = t.querySelector("tbody tr:not(.group):not([hidden])");
+        t.hidden = !any;
+        var h = t.previousElementSibling;
+        while (h && h.tagName !== "H3") { h.hidden = !any; h = h.previousElementSibling; }
+        if (h) h.hidden = !any;
+      });
+      empty.hidden = shown > 0;
+    });
+
+    /* ---------- live timeline (a small simulation of the scheduler) ---------- */
+    var canvas = document.getElementById("timeline");
+    var ctx = canvas.getContext("2d");
+    var pauseBtn = document.querySelector(".timeline-toggle");
+    var reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+    var PAST = 2500, FUTURE = 5500, GUTTER = 96, WINDOW = 8000;
+    var LANES = ["queue", "executor 0", "executor 1"];
+    var sim, colors, W, H, laneH, running = true, visible = true, last = 0;
+
+    function reset() {
+      sim = {
+        t: 0,
+        tasks: [
+          { name: "heartbeat", due: 400, interval: 1800, dur: 500, prio: 0 },
+          { name: "sync", due: 1200, interval: 4200, dur: 1300, prio: 0 },
+          { name: "report", due: 2600, interval: 0, dur: 900, prio: 0 },
+          { name: "alert", due: 2600, interval: 0, dur: 600, prio: 8 }
+        ],
+        free: [0, 0],
+        runs: [],
+        nextSpawn: 5200,
+        spawn: 0
+      };
+    }
+    function weight(p) { return 1 + Math.log(1 + Math.max(0, p)); }
+    function step(dt) {
+      sim.t += dt;
+      var t = sim.t;
+      if (t >= sim.nextSpawn) {
+        var pair = [["export", 1400, 0], ["cleanup", 800, 0], ["email", 700, 5], ["index", 1100, 0]];
+        var a = pair[sim.spawn % pair.length], b = pair[(sim.spawn + 1) % pair.length];
+        sim.tasks.push({ name: a[0], due: t + 2400, interval: 0, dur: a[1], prio: a[2] });
+        sim.tasks.push({ name: b[0], due: t + 2400, interval: 0, dur: b[1], prio: b[2] });
+        sim.spawn += 2;
+        sim.nextSpawn = t + 3600;
+      }
+      for (var lane = 0; lane < sim.free.length; lane++) {
+        if (sim.free[lane] > t) continue;
+        var due = sim.tasks.filter(function (k) { return k.due <= t; });
+        if (!due.length) break;
+        due.sort(function (x, y) {
+          var ux = (t - x.due) * weight(x.prio), uy = (t - y.due) * weight(y.prio);
+          return uy - ux || y.prio - x.prio;
+        });
+        var k = due[0];
+        sim.runs.push({ lane: lane, name: k.name, start: t, end: t + k.dur, prio: k.prio });
+        sim.free[lane] = t + k.dur;
+        if (k.interval > 0) k.due = t + k.interval;
+        else sim.tasks.splice(sim.tasks.indexOf(k), 1);
+      }
+      sim.runs = sim.runs.filter(function (r) { return r.end > t - PAST - 500; });
+    }
+
+    function readColors() {
+      var cs = getComputedStyle(document.documentElement);
+      colors = {
+        ink: cs.getPropertyValue("--ink").trim(),
+        muted: cs.getPropertyValue("--muted").trim(),
+        rule: cs.getPropertyValue("--rule").trim(),
+        panel: cs.getPropertyValue("--panel").trim(),
+        paper: cs.getPropertyValue("--paper").trim(),
+        signal: cs.getPropertyValue("--signal").trim()
+      };
+    }
+    function size() {
+      var r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+      W = r.width; H = r.height;
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      laneH = (H - 28) / LANES.length;
+      GUTTER = W < 500 ? 70 : 96;
+      // keep a readable scale on narrow screens: show less time instead of squeezing
+      var pxPerMs = Math.min(0.09, Math.max(0.055, (W - GUTTER) / 8000));
+      WINDOW = (W - GUTTER) / pxPerMs;
+      PAST = WINDOW * 0.3; FUTURE = WINDOW - PAST;
+    }
+    function xOf(time) {
+      var span = W - GUTTER;
+      return GUTTER + ((time - sim.t) + PAST) / WINDOW * span;
+    }
+    function rr(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+    }
+    function chipLabel(text, x, y, w, color) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x + 4, y, Math.max(0, w - 8), laneH); ctx.clip();
+      ctx.fillStyle = color;
+      ctx.fillText(text, x + 7, y + laneH / 2 + 1);
+      ctx.restore();
+    }
+    function draw() {
+      var t = sim.t, nowX = xOf(t);
+      ctx.clearRect(0, 0, W, H);
+      ctx.font = "600 12px Overpass, system-ui, sans-serif";
+      ctx.textBaseline = "middle";
+      // lanes
+      for (var i = 0; i < LANES.length; i++) {
+        var y = 4 + i * laneH;
+        ctx.fillStyle = i === 0 ? colors.panel : "transparent";
+        if (i === 0) ctx.fillRect(GUTTER, y, W - GUTTER, laneH);
+        ctx.strokeStyle = colors.rule; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(GUTTER, y + laneH + 0.5); ctx.lineTo(W, y + laneH + 0.5); ctx.stroke();
+        ctx.fillStyle = colors.muted;
+        ctx.fillText(LANES[i], 0, y + laneH / 2 + 1);
+      }
+      // second ticks
+      ctx.strokeStyle = colors.rule;
+      for (var s = Math.ceil((t - PAST) / 1000) * 1000; s <= t + FUTURE; s += 1000) {
+        var tx = Math.round(xOf(s)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(tx, H - 22); ctx.lineTo(tx, H - 16); ctx.stroke();
+      }
+      ctx.fillStyle = colors.muted;
+      ctx.font = "400 11px Overpass, system-ui, sans-serif";
+      ctx.fillText("past", GUTTER, H - 8);
+      ctx.textAlign = "right"; ctx.fillText("future", W, H - 8); ctx.textAlign = "left";
+      ctx.font = "600 12px Overpass, system-ui, sans-serif";
+      // queued tasks (future, or due and waiting at the now line)
+      var rowEnd = [-1e9, -1e9], rowH = (laneH - 12) / 2;
+      sim.tasks.slice().sort(function (a, b) { return a.due - b.due; }).forEach(function (k) {
+        var label = k.name + (k.prio ? "  p" + k.prio : "");
+        var w = ctx.measureText(label).width + 16;
+        var x = Math.max(k.due <= t ? nowX + 4 : xOf(k.due), nowX + 4);
+        var row = rowEnd[0] <= x ? 0 : (rowEnd[1] <= x ? 1 : (rowEnd[0] <= rowEnd[1] ? 0 : 1));
+        x = Math.max(x, rowEnd[row]);
+        rowEnd[row] = x + w + 4;
+        if (x > W) return;
+        var y = 4 + 4 + row * (rowH + 4);
+        rr(x, y, w, rowH, 3);
+        ctx.fillStyle = colors.paper; ctx.fill();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = k.due <= t ? colors.signal : colors.ink; ctx.stroke();
+        ctx.fillStyle = colors.ink;
+        ctx.fillText(label, x + 8, y + rowH / 2 + 1);
+      });
+      // runs on executors
+      sim.runs.forEach(function (r) {
+        var y = 4 + (r.lane + 1) * laneH + 5, h = laneH - 10;
+        var x1 = xOf(r.start), x2 = Math.min(xOf(r.end), nowX);
+        if (x2 <= GUTTER) return;
+        var live = r.end > t;
+        var x = Math.max(x1, GUTTER), w = Math.max(2, x2 - x);
+        rr(x, y, w, h, 4);
+        ctx.fillStyle = live ? colors.signal : colors.ink;
+        ctx.globalAlpha = live ? 1 : 0.85; ctx.fill(); ctx.globalAlpha = 1;
+        chipLabel(r.name, x, 4 + (r.lane + 1) * laneH, w, colors.paper);
+      });
+      // now line
+      ctx.strokeStyle = colors.signal; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(nowX, 0); ctx.lineTo(nowX, H - 14); ctx.stroke();
+      ctx.fillStyle = colors.signal;
+      ctx.font = "800 11px Overpass, system-ui, sans-serif";
+      ctx.textAlign = "center"; ctx.fillText("now", nowX, H - 6); ctx.textAlign = "left";
+    }
+    var looping = false;
+    function loop(ts) {
+      if (!running || !visible) { looping = false; last = 0; return; }
+      var dt = last ? Math.min(64, ts - last) : 16;
+      last = ts;
+      step(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+    function kick() {
+      if (running && visible && !looping) { looping = true; last = 0; requestAnimationFrame(loop); }
+    }
+    function setRunning(on) {
+      running = on;
+      pauseBtn.textContent = on ? "Pause" : "Play";
+      pauseBtn.setAttribute("aria-pressed", String(!on));
+      kick();
+    }
+
+    reset(); readColors(); size();
+    if (reduce.matches) {
+      // reduced motion: a still frame of a busy moment; Play still works on request
+      for (var i = 0; i < 400; i++) step(16);
+      draw();
+      setRunning(false);
+    } else {
+      draw();
+      kick();
+    }
+
+    pauseBtn.addEventListener("click", function () { setRunning(!running); });
+    window.addEventListener("resize", function () { size(); draw(); });
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function () { readColors(); draw(); });
+    document.addEventListener("visibilitychange", function () { visible = !document.hidden; kick(); });
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(function (entries) {
+        visible = entries[0].isIntersecting && !document.hidden;
+        kick();
+      }).observe(canvas);
+    }
+    document.fonts && document.fonts.ready.then(function () { draw(); });
+  })();
   </script>
 </body>
 </html>
