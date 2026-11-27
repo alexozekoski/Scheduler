@@ -41,6 +41,11 @@ public class SchedulerLookupTest {
         check(b.isThreadExecutor(runningOn.get()) && !a.isThreadExecutor(runningOn.get()), "isThreadExecutor() per scheduler");
         check(Scheduler.getSchedulerByCurrentThread() == null && !a.isCurrentThreadExecutor(), "the main thread is not an executor");
         check(Scheduler.getSchedulerByThread(null) == null, "getSchedulerByThread(null) should return null");
+        // get() returns as soon as the task completes; the executor marks itself idle a moment later
+        long deadline = System.currentTimeMillis() + 1000;
+        while (b.getExecutor(ref[0]) != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5);
+        }
         check(b.getExecutor(ref[0]) == null, "getExecutor() of a finished task should return null");
         System.out.println("OK   lookups by thread");
 

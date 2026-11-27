@@ -126,7 +126,8 @@ scheduler.shutdown();</code></pre>
         </dl>
 
         <h3 id="timing">Timing</h3>
-        <p>The delay counts from the moment a task is scheduled. An interval task runs again <code>interval</code> milliseconds after the <em>start</em> of each run, until it is canceled or the scheduler shuts down. Delay and interval can be changed at any time and take effect immediately.</p>
+        <p>The delay counts from the moment a task is scheduled. By default (fixed delay) an interval task runs again <code>interval</code> milliseconds after the <em>actual start</em> of each run, so small start delays add up over time; with <a href="#fixed-rate">fixed rate</a>, runs stay on a fixed grid instead. Delay and interval can be changed at any time and take effect immediately.</p>
+        <p>All timing uses a monotonic clock based on <code>System.nanoTime()</code>, so adjusting the system clock (NTP corrections, manual changes) never makes a task run early or late.</p>
 
         <h3 id="priority">Order and priority</h3>
         <p>Tasks that are due always run before tasks that are not. Among due tasks, the most overdue runs first, with its lateness multiplied by a priority weight:</p>
@@ -187,6 +188,14 @@ scheduler.scheduleAtInterval(() -&gt; tick(), 0, 1000);
 scheduler.scheduleAtInterval(() -&gt; tick(), 1, 2, TimeUnit.SECONDS);</code></pre>
         <p class="note"><code>scheduleAtInterval(run, interval)</code> waits one interval before the first run, but <code>scheduleAtInterval(name, run, interval)</code> runs the first time immediately. Pass an explicit delay to avoid surprises.</p>
 
+        <h3 id="fixed-rate">Fixed rate</h3>
+        <p><code>scheduleAtInterval</code> counts each interval from the actual start of the previous run, so the small delay in starting every run adds up: about 1% on Linux, more on Windows, where the system timer has ~15 ms granularity. Use fixed rate when runs must stay on schedule:</p>
+<pre><code class="java">scheduler.scheduleAtFixedRate(() -&gt; sample(), 0, 1000);   // delay, interval
+
+Task task = scheduler.scheduleAtInterval(() -&gt; tick(), 0, 100);
+task.setFixedRate(true);                                  // switch an existing task</code></pre>
+        <p>Runs are due at <code>delay + k * interval</code> however long each run takes. A run late by less than one interval runs at once; slots missed by a whole interval or more are skipped instead of run back to back.</p>
+
         <h3 id="run-full">Full control</h3>
         <p>Every method above delegates to this one. An interval of 0 makes a one-shot task.</p>
 <pre><code class="java">scheduler.schedule(name, runnable, delay, interval, timeUnit, priority);</code></pre>
@@ -222,7 +231,7 @@ task.schedule();</code></pre>
 <pre><code class="java">task.get();                        // wait without a limit
 task.get(5000);                    // wait up to 5 s, returns silently on timeout
 task.get(5, TimeUnit.SECONDS);
-task.getSkippingInterrupted();     // prints InterruptedException instead of throwing
+task.getSkippingInterrupted();     // prints the interruption instead of throwing
 
 boolean done = task.isCompleted(); // check after a timed get()</code></pre>
         <p><code>get()</code> returns when the task completes, is canceled or the scheduler shuts down. For an interval task it returns after the next run.</p>
@@ -264,7 +273,7 @@ task.setName("renamed");</code></pre>
         </table>
 
         <h3 id="manual">Manual execution</h3>
-        <p><code>task.execute()</code> runs the task right away on the calling thread. It does not change when the next scheduled run happens and never puts the task back in the queue.</p>
+        <p><code>task.execute()</code> runs the task right away on the calling thread and never puts it back in the queue. For an interval task with fixed delay, the next scheduled run is then counted from this manual run; with fixed rate the schedule is kept. A canceled task does not run.</p>
       </section>
 
       <section id="threads">
@@ -435,7 +444,8 @@ Task t2 = scheduler.schedule((Runnable) () -&gt; compute(), 1000);</code></pre>
             <tr class="group"><th colspan="2" scope="rowgroup">Schedule tasks</th></tr>
             <tr><td><code>execute(run[, priority])</code></td><td>Run once, as soon as possible; returns the <code>Task</code></td></tr>
             <tr><td><code>schedule(run, delay[, timeUnit][, priority])</code></td><td>Run once after a delay</td></tr>
-            <tr><td><code>scheduleAtInterval(run, [delay,] interval[, timeUnit][, priority])</code></td><td>Run repeatedly until canceled</td></tr>
+            <tr><td><code>scheduleAtInterval(run, [delay,] interval[, timeUnit][, priority])</code></td><td>Run repeatedly until canceled (fixed delay)</td></tr>
+            <tr><td><code>scheduleAtFixedRate(run, delay, interval[, timeUnit])</code></td><td>Run repeatedly on a fixed grid (fixed rate)</td></tr>
             <tr><td><code>schedule(name, run, delay, interval, timeUnit, priority)</code></td><td>Full control; all overloads delegate here</td></tr>
             <tr><td><code>execute(Callable)</code>, <code>schedule(Callable, delay)</code></td><td>Block and return the callable's result</td></tr>
             <tr><td><code>createUnscheduledTask(run, [delay, interval, priority])</code></td><td>Create a task; start it later with <code>Task.schedule()</code></td></tr>
@@ -472,6 +482,7 @@ Task t2 = scheduler.schedule((Runnable) () -&gt; compute(), 1000);</code></pre>
             <tr><td><code>onCatch(TaskException)</code></td><td>Handler for failed runs; returns the task</td></tr>
             <tr><td><code>onFinally(Runnable)</code></td><td>Callback after every run; returns the task</td></tr>
             <tr><td><code>setDelay(long)</code>, <code>setInterval(long)</code></td><td>Change timing; immediate</td></tr>
+            <tr><td><code>setFixedRate(boolean)</code>, <code>isFixedRate()</code></td><td>Fixed rate instead of fixed delay for interval runs</td></tr>
             <tr><td><code>getDelay()</code>, <code>getInterval()</code>, <code>getStart()</code>, <code>getDelaySystemTime()</code></td><td>Timing; time left until the next run</td></tr>
             <tr><td><code>isScheduled()</code>, <code>isInExcution()</code>, <code>isCompleted()</code>, <code>isCanceled()</code>, <code>isInterval()</code></td><td>State</td></tr>
             <tr><td><code>isExecutingInCurrentThread()</code></td><td>Whether the calling thread is running this task</td></tr>

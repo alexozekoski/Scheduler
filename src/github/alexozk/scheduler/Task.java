@@ -90,9 +90,9 @@ public class Task implements Comparable<Task> {
     private volatile long interval = 0;
 
     /**
-     * Time, in epoch milliseconds, from which the current delay or interval is counted.
+     * Time, in milliseconds of the scheduler clock (monotonic, aligned with epoch time when the program started), from which the current delay or interval is counted.
      */
-    private volatile long start = System.currentTimeMillis();
+    private volatile long start = TimeSource.now();
 
     /**
      * Number of executions so far, including manual ones.
@@ -160,6 +160,27 @@ public class Task implements Comparable<Task> {
     private volatile Runnable runFinally = null;
 
     /**
+     * {@code true} to keep interval runs on the grid {@code start + k * interval}
+     * (fixed rate) instead of counting from the actual start of each run.
+     */
+    private volatile boolean fixedRate = false;
+
+    /**
+     * {@code true} from the end of a failed run until the executor has picked
+     * the {@code onCatch} handler for it (guarded by this task's lock). While it
+     * is set, a handler registered with {@link #onCatch(TaskException)} is left
+     * for the executor instead of being run at once, so it runs exactly once.
+     */
+    private boolean catchPending = false;
+
+    /**
+     * {@code true} from the end of a run until the executor has picked the
+     * {@code onFinally} callback for it (guarded by this task's lock); see
+     * {@link #catchPending}.
+     */
+    private boolean finallyPending = false;
+
+    /**
      * Thread currently executing this task; detects re-entrant
      * {@link #execute()}.
      */
@@ -219,10 +240,12 @@ public class Task implements Comparable<Task> {
      * <p>
      * Listeners, {@link #onCatch(TaskException)} and
      * {@link #onFinally(Runnable)} are called as for a scheduled run, but a
-     * manual run never puts the task back in the queue and does not change
-     * when the next scheduled run happens. If the task is already running on
-     * another thread, this call waits for that run to finish first. Does
-     * nothing if the task is canceled.
+     * manual run never puts the task back in the queue. For a scheduled
+     * interval task with fixed delay (the default), the next scheduled run is
+     * counted from this manual run; with {@link #setFixedRate(boolean) fixed
+     * rate} the schedule is kept. If the task is already running on another
+     * thread, this call waits for that run to finish first. Does nothing if the
+     * task is canceled.
      *
      * @throws IllegalStateException if called from inside the task's own body
      */
@@ -246,6 +269,7 @@ public class Task implements Comparable<Task> {
     void execute(long expectedGeneration) {
         final boolean interval;
         final long gen;
+        final long due;
         synchronized (this) {
             if (inExcution && executingThread == Thread.currentThread()) {
                 // execute() called from inside the task itself would block the thread forever
@@ -281,6 +305,8 @@ public class Task implements Comparable<Task> {
             // the run cannot leave the task in an inconsistent state
             interval = isInterval();
             gen = generation;
+            // when this run was due, for fixed rate: delays must not add up
+            due = start + (interval && executions > executionsAtSchedule ? this.interval : delay);
             inExcution = true;
             executingThread = Thread.currentThread();
             error = null;
@@ -290,7 +316,7 @@ public class Task implements Comparable<Task> {
         Exception err = null;
         java.util.ArrayDeque<Task> running = RUNNING_IN_THREAD.get();
         running.push(this);
-        long startRun = System.currentTimeMillis();
+        long startRun = TimeSource.now();
         try {
             // listener inside the try: an exception here must not skip
             // completeTask (an interval task would be lost, stuck in execution)
@@ -301,14 +327,19 @@ public class Task implements Comparable<Task> {
             err = toException(ex);
             error = err;
         } finally {
-            long endRun = System.currentTimeMillis();
+            long endRun = TimeSource.now();
             synchronized (this) {
                 this.executionTime = endRun - startRun;
                 executions++;
                 // only update the start if nobody rescheduled during the run
                 // (otherwise the delay of the new schedule would be ignored)
                 if (interval && generation == gen) {
-                    start = startRun;
+                    if (!fixedRate) {
+                        start = startRun;
+                    } else if (expectedGeneration >= 0) {
+                        start = nextFixedRateStart(due, endRun);
+                    }
+                    // a manual run of a fixed-rate task keeps the grid
                 }
             }
             try {
@@ -334,19 +365,23 @@ public class Task implements Comparable<Task> {
                     scheduled = false;
                     canceled = true;
                 }
+                // the callbacks of this run are still to come: a callback registered
+                // from now on is left for this thread, so it does not run twice
+                catchPending = err != null;
+                finallyPending = true;
                 notifyAll();
             }
         }
 
         if (err != null) {
-            executeCatch(err);
+            executeCatch(err, true);
             try {
                 scheduler.onError(this, err);
             } catch (Throwable ex) {
                 ex.printStackTrace();
             }
         }
-        executeFinally();
+        executeFinally(true);
 
     }
 
@@ -417,10 +452,10 @@ public class Task implements Comparable<Task> {
         boolean runNow;
         synchronized (this) {
             this.runFinally = run;
-            runNow = this.isCompleted();
+            runNow = this.isCompleted() && !finallyPending;
         }
         if (runNow) {
-            executeFinally();
+            executeFinally(false);
         }
         return this;
     }
@@ -443,10 +478,10 @@ public class Task implements Comparable<Task> {
         synchronized (this) {
             this.runCatch = run;
             err = this.error;
-            runNow = this.isCompleted() && err != null;
+            runNow = this.isCompleted() && err != null && !catchPending;
         }
         if (runNow) {
-            executeCatch(err);
+            executeCatch(err, false);
         }
         return this;
     }
@@ -456,12 +491,20 @@ public class Task implements Comparable<Task> {
      * there is none. Exceptions from the handler are printed and ignored.
      *
      * @param err the error, may be {@code null} (then nothing happens)
+     * @param fromRun {@code true} when called by the thread that ran the task:
+     * the handler is read and the pending mark cleared in one step
      */
-    private void executeCatch(Exception err) {
+    private void executeCatch(Exception err, boolean fromRun) {
         if (err == null) {
             return;
         }
-        TaskException handler = runCatch;
+        TaskException handler;
+        synchronized (this) {
+            handler = runCatch;
+            if (fromRun) {
+                catchPending = false;
+            }
+        }
         try {
             if (handler != null) {
                 handler.run(err);
@@ -476,9 +519,18 @@ public class Task implements Comparable<Task> {
     /**
      * Runs the {@link #onFinally(Runnable)} callback, if any. Exceptions from the
      * callback are printed and ignored.
+     *
+     * @param fromRun {@code true} when called by the thread that ran the task:
+     * the callback is read and the pending mark cleared in one step
      */
-    private void executeFinally() {
-        Runnable handler = runFinally;
+    private void executeFinally(boolean fromRun) {
+        Runnable handler;
+        synchronized (this) {
+            handler = runFinally;
+            if (fromRun) {
+                finallyPending = false;
+            }
+        }
         try {
             if (handler != null) {
                 handler.run();
@@ -511,7 +563,7 @@ public class Task implements Comparable<Task> {
             // if rescheduled during its own run, the current run will still
             // increment 'executions'; count it so the new delay is honored
             executionsAtSchedule = executions + (inExcution ? 1 : 0);
-            start = System.currentTimeMillis();
+            start = TimeSource.now();
             scheduled = true;
             gen = ++generation;
         }
@@ -560,11 +612,11 @@ public class Task implements Comparable<Task> {
                 }
             }
             long startExecutions = executions;
-            long deadline = timeout > 0 ? System.currentTimeMillis() + timeout : 0;
+            long deadline = timeout > 0 ? TimeSource.now() + timeout : 0;
             while (!completed && !canceled && !scheduler.isShutdown()
                     && (!isInterval() || executions == startExecutions)) {
                 if (timeout > 0) {
-                    long remaining = deadline - System.currentTimeMillis();
+                    long remaining = deadline - TimeSource.now();
                     if (remaining <= 0) {
                         return;
                     }
@@ -597,8 +649,8 @@ public class Task implements Comparable<Task> {
     }
 
     /**
-     * Like {@link #get(long)}, but an interruption is printed instead of thrown.
-     * Useful for chaining.
+     * Like {@link #get(long)}, but an interruption is printed instead of thrown,
+     * and the thread's interrupt status is set again. Useful for chaining.
      *
      * @param timeout maximum time to wait, in milliseconds; 0 waits forever
      * @return this task
@@ -608,23 +660,19 @@ public class Task implements Comparable<Task> {
             get(timeout);
         } catch (InterruptedException ex) {
             ex.printStackTrace();
+            Thread.currentThread().interrupt(); // keep the interrupt status for the caller
         }
         return this;
     }
 
     /**
-     * Like {@link #get()}, but an interruption is printed instead of thrown.
-     * Useful for chaining.
+     * Like {@link #get()}, but an interruption is printed instead of thrown,
+     * and the thread's interrupt status is set again. Useful for chaining.
      *
      * @return this task
      */
     public Task getSkippingInterrupted() {
-        try {
-            get(0);
-        } catch (InterruptedException ex) {
-            ex.printStackTrace();
-        }
-        return this;
+        return getSkippingInterrupted(0);
     }
 
     /**
@@ -654,13 +702,13 @@ public class Task implements Comparable<Task> {
      * due (negative values tell how late it is)}
      */
     public long getDelaySystemTime() {
-        return getDelaySystemTime(System.currentTimeMillis());
+        return getDelaySystemTime(TimeSource.now());
     }
 
     /**
      * Computes how long until the next run, relative to a given time.
      *
-     * @param start the reference time, in epoch milliseconds
+     * @param start the reference time, in milliseconds of the scheduler clock (monotonic, aligned with epoch time when the program started)
      * @return milliseconds from {@code start} until the next run is due; negative
      * means overdue
      */
@@ -670,6 +718,19 @@ public class Task implements Comparable<Task> {
             return interval - pass;
         }
         return delay - pass;
+    }
+
+    /**
+     * {@return when the next run is due, in milliseconds of the scheduler
+     * clock: the start plus the delay (first run) or the interval (next runs).
+     * The scheduler queue uses it as the ordering key of tasks that are not due
+     * yet}
+     */
+    long dueTime() {
+        if (isInterval() && executions > executionsAtSchedule) {
+            return start + interval;
+        }
+        return start + delay;
     }
 
     /**
@@ -719,9 +780,11 @@ public class Task implements Comparable<Task> {
     }
 
     /**
-     * {@return the time, in epoch milliseconds, from which the current delay or
-     * interval is counted: when the task was scheduled or, for interval tasks,
-     * when the last run started}
+     * {@return the time from which the current delay or interval is counted:
+     * when the task was scheduled or, for interval tasks, when the last run
+     * started (or, with {@link #isFixedRate() fixed rate}, when it was due).
+     * In milliseconds of the scheduler clock (monotonic, aligned with epoch time when the program started); it does not follow later changes of the system
+     * clock}
      */
     public long getStart() {
         return start;
@@ -768,6 +831,7 @@ public class Task implements Comparable<Task> {
         data.addProperty("executions", executions);
         data.addProperty("completed", completed);
         data.addProperty("execution_time", executionTime == -1 ? null : executionTime);
+        data.addProperty("fixed_rate", fixedRate);
         return data;
     }
 
@@ -808,7 +872,7 @@ public class Task implements Comparable<Task> {
      */
     @Override
     public int compareTo(Task o) {
-        return compareAt(o, System.currentTimeMillis());
+        return compareAt(o, TimeSource.now());
     }
 
     /**
@@ -975,6 +1039,58 @@ public class Task implements Comparable<Task> {
      */
     public boolean isScheduled() {
         return scheduled;
+    }
+
+    /**
+     * Chooses how the next run of an interval task is timed.
+     * <ul>
+     * <li>{@code false} (default), fixed delay: the next run is due
+     * {@link #getInterval()} ms after the current run actually started. Small
+     * delays in starting each run add up over time (drift).</li>
+     * <li>{@code true}, fixed rate: runs stay on the grid
+     * {@code first due time + k * interval}, so delays do not add up. A run
+     * that is late by less than one interval runs at once; slots missed by a
+     * whole interval or more are skipped instead of run back to back.</li>
+     * </ul>
+     * Takes effect from the next run. Manual runs ({@link #execute()}) never
+     * move the grid.
+     *
+     * @param fixedRate {@code true} for fixed rate
+     * @return this task, for chaining
+     */
+    public Task setFixedRate(boolean fixedRate) {
+        this.fixedRate = fixedRate;
+        return this;
+    }
+
+    /**
+     * {@return {@code true} if interval runs are kept at a fixed rate; see
+     * {@link #setFixedRate(boolean)}}
+     */
+    public boolean isFixedRate() {
+        return fixedRate;
+    }
+
+    /**
+     * Computes the new {@link #start} of a fixed-rate task after a run, so the
+     * next run is due on the grid. Slots missed by a whole interval or more are
+     * skipped.
+     *
+     * @param due when the run that just finished was due
+     * @param now the current time
+     * @return the new start; the next run is due at {@code start + interval}
+     */
+    private long nextFixedRateStart(long due, long now) {
+        long period = interval;
+        if (period <= 0) {
+            return now;
+        }
+        // the next run is due at due + m * period: normally m = 1; when the run
+        // ended m >= 2 whole intervals after it was due, the slots in between
+        // are skipped, so the next run is late by less than one interval
+        long behind = Math.max(0, now - due) / period;
+        long m = Math.max(1, behind);
+        return due + (m - 1) * period;
     }
 
 }

@@ -38,6 +38,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * scheduler.shutdown();
  * }</pre>
  *
+ * <h2>Fixed delay or fixed rate</h2>
+ * {@code scheduleAtInterval} counts each interval from the actual start of the
+ * previous run (fixed delay), so small delays add up over time.
+ * {@code scheduleAtFixedRate} keeps runs on a fixed grid instead; see
+ * {@link Task#setFixedRate(boolean)}. All timing uses a monotonic clock, so
+ * changing the system clock does not affect delays or intervals.
+ *
  * <h2>Runnable or Callable</h2>
  * Overloads taking a {@link Runnable} or {@link TaskRunnable} return the
  * {@link Task} immediately. Overloads taking a {@link Callable} block until the
@@ -97,9 +104,10 @@ public class Scheduler {
     private final long id;
 
     /**
-     * Queue of tasks not yet held by an executor, in execution order.
+     * Queue of tasks not yet held by an executor: a tree by due time for tasks
+     * not due yet, plus the due tasks, picked by urgency (see {@link TaskQueue}).
      */
-    private final LinkedList<Task> tasks = new LinkedList<>();
+    private final TaskQueue tasks = new TaskQueue();
 
     /**
      * Next task id.
@@ -477,14 +485,17 @@ public class Scheduler {
             return;
         }
         Task[] displaced = new Task[1];
-        int guard = tasks.size() + executors.length * 2 + 1;
+        // each pass places one task on an executor; a placement can displace a less urgent
+        // waiting task, which can displace another: bounded by the executors, not the queue
+        int guard = executors.length * (executors.length + 2) + 1;
         while (!tasks.isEmpty() && guard-- > 0) {
-            Task head = tasks.getFirst();
+            // the most urgent due task (urgency computed now), or the next one to become due
+            Task head = tasks.peek(TimeSource.now());
             Executor target = pickExecutorFor(head);
             if (target == null) {
                 return;
             }
-            tasks.removeFirst();
+            tasks.remove(head);
             if (target.offerTask(head, displaced)) {
                 if (displaced[0] != null) {
                     sortTask(displaced[0]);
@@ -1769,6 +1780,117 @@ public class Scheduler {
     }
 
     /**
+     * Runs a task repeatedly at a fixed rate: the first run happens after
+     * {@code delay}, then runs stay on the grid {@code delay + k * interval}, so
+     * small delays in starting each run do not add up. A run late by less than
+     * one interval runs at once; slots missed by a whole interval or more are
+     * skipped. See {@link Task#setFixedRate(boolean)}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between consecutive due times, in milliseconds;
+     * greater than zero
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws IllegalArgumentException if {@code interval} is not greater than
+     * zero
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtFixedRate(Runnable run, long delay, long interval) {
+        return scheduleAtFixedRate(null, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a named task repeatedly at a fixed rate. See
+     * {@link #scheduleAtFixedRate(Runnable, long, long)}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()};
+     * may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in milliseconds
+     * @param interval time between consecutive due times, in milliseconds;
+     * greater than zero
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws IllegalArgumentException if {@code interval} is not greater than
+     * zero
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtFixedRate(String name, Runnable run, long delay, long interval) {
+        return scheduleAtFixedRate(name, run, delay, interval, TimeUnit.MILLISECONDS, 0);
+    }
+
+    /**
+     * Runs a task repeatedly at a fixed rate. See
+     * {@link #scheduleAtFixedRate(Runnable, long, long)}.
+     *
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between consecutive due times, in {@code timeUnit};
+     * greater than zero
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws IllegalArgumentException if {@code interval} is not greater than
+     * zero
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtFixedRate(Runnable run, long delay, long interval, TimeUnit timeUnit) {
+        return scheduleAtFixedRate(null, run, delay, interval, timeUnit, 0);
+    }
+
+    /**
+     * Runs a task repeatedly at a fixed rate, with full control. See
+     * {@link #scheduleAtFixedRate(Runnable, long, long)}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()};
+     * may be {@code null}
+     * @param run the code to run
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between consecutive due times, in {@code timeUnit};
+     * greater than zero
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run
+     * first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws IllegalArgumentException if {@code interval} is not greater than
+     * zero
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtFixedRate(String name, Runnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
+        return scheduleAtFixedRate(name, (Task t) -> {
+            run.run();
+        }, delay, interval, timeUnit, priority);
+    }
+
+    /**
+     * Runs a task that receives its own {@link Task} repeatedly at a fixed rate,
+     * with full control. See {@link #scheduleAtFixedRate(Runnable, long, long)}.
+     *
+     * @param name task name, shown in {@code toString()} and {@code toJson()};
+     * may be {@code null}
+     * @param run the code to run; it receives its own {@link Task}
+     * @param delay delay before the first run, in {@code timeUnit}
+     * @param interval time between consecutive due times, in {@code timeUnit};
+     * greater than zero
+     * @param timeUnit unit of {@code delay} and {@code interval}
+     * @param priority priority; when several tasks are due, higher values run
+     * first (default 0)
+     * @return the scheduled task, to wait for it, cancel it or attach callbacks
+     * @throws IllegalArgumentException if {@code interval} is not greater than
+     * zero
+     * @throws RuntimeException if the scheduler has been shut down
+     */
+    public Task scheduleAtFixedRate(String name, TaskRunnable run, long delay, long interval, TimeUnit timeUnit, int priority) {
+        if (interval <= 0) {
+            throw new IllegalArgumentException("interval must be greater than zero, got " + interval);
+        }
+        if (this.isShutdown || this.closing) {
+            throw new RuntimeException("Scheduler " + getName() + " has been shut down and cannot accept new tasks");
+        }
+        Task task = createUnscheduledTask(name, run, delay, interval, timeUnit, priority).setFixedRate(true);
+        task.schedule();
+        return task;
+    }
+
+    /**
      * Cancels a task. Same as {@link Task#cancel()}.
      *
      * @param task the task to cancel, may be {@code null}
@@ -1809,38 +1931,21 @@ public class Scheduler {
      */
     @Deprecated
     public synchronized Task getNextTask() {
-        if (tasks.isEmpty()) {
-            return null;
+        Task next = tasks.peek(TimeSource.now());
+        if (next != null) {
+            tasks.remove(next);
         }
-        return tasks.removeFirst();
+        return next;
     }
 
     /**
-     * Adds a task to the queue and re-sorts it with a single "now", so the
-     * comparator stays consistent.
+     * Adds a task to the queue, in O(log n). Its due time is read now, so an
+     * interval task re-inserted after a run is placed at its next run.
      *
      * @param task the task to add
      */
     private void sortTask(Task task) {
         tasks.add(task);
-        resortTasks();
-    }
-
-    /**
-     * Sorts the queue by keys computed once per task, so the comparator stays
-     * consistent even while the clock moves or fields change on another thread.
-     */
-    private void resortTasks() {
-        final long now = System.currentTimeMillis();
-        ArrayList<Task.SortKey> keys = new ArrayList<>(tasks.size());
-        for (Task t : tasks) {
-            keys.add(t.sortKey(now));
-        }
-        keys.sort(Task::compareKeys);
-        tasks.clear();
-        for (Task.SortKey k : keys) {
-            tasks.add(k.task);
-        }
     }
 
     /**
@@ -2154,8 +2259,7 @@ public class Scheduler {
     private void cancelQueuedTasks() {
         List<Task> pending;
         synchronized (this) {
-            pending = new ArrayList<>(tasks);
-            tasks.clear();
+            pending = tasks.removeAll();
         }
         for (Task t : pending) {
             t.cancel();
@@ -2166,10 +2270,7 @@ public class Scheduler {
      * {@return the first queued task without removing it, or {@code null}}
      */
     private synchronized Task getFirstTask() {
-        if (!tasks.isEmpty()) {
-            return tasks.getFirst();
-        }
-        return null;
+        return tasks.peek(TimeSource.now());
     }
 
     /**
@@ -2292,7 +2393,7 @@ public class Scheduler {
         data.addProperty("total_tasks_completed", getTotalTasksCompleted());
 
         JsonArray ts = new JsonArray(tasks.size());
-        for (Task t : tasks) {
+        for (Task t : tasks.snapshot(TimeSource.now())) {
             ts.add(t.toJson());
         }
         JsonArray executors = null;
@@ -2506,7 +2607,7 @@ public class Scheduler {
             }
         }
         Collections.sort(tasks);
-        tasks.addAll(this.tasks);
+        tasks.addAll(this.tasks.snapshot(TimeSource.now()));
         return tasks;
     }
 

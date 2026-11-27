@@ -32,13 +32,16 @@ scheduler.shutdown();
 - [Error handling](#error-handling)
 - [Services](#services)
 - [Debugging and monitoring](#debugging-and-monitoring)
+- [Performance](#performance)
 - [Thread safety and pitfalls](#thread-safety-and-pitfalls)
 - [API overview](#api-overview)
 - [Building, Javadoc and tests](#building-javadoc-and-tests)
 
 ## Features
 
-- One-shot, delayed and repeating (interval) tasks
+- One-shot, delayed and repeating (interval) tasks, with fixed delay or fixed rate
+- Monotonic clock: changing the system clock does not affect delays or intervals
+- Scales to hundreds of thousands of pending tasks: adding and canceling cost O(log n), good for global timeouts
 - `Runnable`, `Callable` (blocking, returns the result) and `TaskRunnable` (receives its own `Task`)
 - Priorities that weight overdue tasks
 - Single executor (strict order) or several executors in parallel, resizable at runtime
@@ -81,7 +84,7 @@ Packages:
 
 **Task.** A body plus its timing (`delay`, optional `interval`), `priority`, state and result. Every `execute`, `schedule` and `scheduleAtInterval` call returns the `Task` (except the `Callable` variants, which return the result).
 
-**Timing.** The delay is counted from the moment the task is scheduled. An interval task runs again `interval` milliseconds after the *start* of each run, until it is canceled or the scheduler shuts down.
+**Timing.** The delay is counted from the moment the task is scheduled. By default (fixed delay) an interval task runs again `interval` milliseconds after the *actual start* of each run, so small start delays add up over time. With fixed rate, runs stay on the grid `delay + k * interval` instead (see [fixed rate](#fixed-rate)). All timing uses a monotonic clock based on `System.nanoTime()`: adjusting the system clock (NTP, manual changes) never makes tasks run early or late.
 
 **Order and priority.** Tasks that are due always run before tasks that are not. Among due tasks, the most overdue runs first, with its lateness multiplied by `1 + ln(1 + priority)`. On a tie the higher priority wins. The default priority is 0; negative values count as 0 for the weight.
 
@@ -134,6 +137,20 @@ scheduler.scheduleAtInterval(() -> tick(), 1, 2, TimeUnit.SECONDS); // delay 1 s
 ```
 
 > `scheduleAtInterval(run, interval)` waits one interval before the first run, while `scheduleAtInterval(name, run, interval)` runs the first time immediately. Pass an explicit delay to avoid surprises.
+
+### Fixed rate
+
+`scheduleAtInterval` uses fixed delay: each interval is counted from the actual start of the previous run, so the small delay in starting every run adds up (about 1% on Linux; more on Windows, where the system timer has ~15 ms granularity). Use fixed rate when runs must stay on schedule, for example "every minute, on the minute":
+
+```java
+scheduler.scheduleAtFixedRate(() -> sample(), 0, 1000);          // delay, interval
+scheduler.scheduleAtFixedRate("sampler", () -> sample(), 0, 1, TimeUnit.SECONDS);
+
+Task task = scheduler.scheduleAtInterval(() -> tick(), 0, 100);
+task.setFixedRate(true);                                          // switch an existing task
+```
+
+With fixed rate, runs are due at `delay + k * interval` no matter how long each run takes. A run that is late by less than one interval runs at once; slots missed by a whole interval or more (for example after a very long run) are skipped instead of run back to back.
 
 ### Full control
 
@@ -188,7 +205,7 @@ task.schedule();
 task.get();                        // wait without a limit
 task.get(5000);                    // wait up to 5 s (returns silently on timeout)
 task.get(5, TimeUnit.SECONDS);
-task.getSkippingInterrupted();     // same, but prints InterruptedException instead of throwing
+task.getSkippingInterrupted();     // prints InterruptedException instead of throwing (keeps the interrupt flag)
 
 boolean done = task.isCompleted(); // check after a timed get()
 ```
@@ -235,6 +252,7 @@ task.setName("renamed");
 | `isCompleted()` | A one-shot task finished (interval tasks never complete) |
 | `isCanceled()` | Canceled, explicitly or by a shutdown |
 | `isInterval()` | `interval > 0` |
+| `isFixedRate()` | Interval runs stay on a fixed grid (see [fixed rate](#fixed-rate)) |
 | `getExecutions()` | Number of runs, including manual ones |
 | `getExecutionTime()` | Duration of the last run in ms, `-1` if it never ran |
 | `getError()` | Exception of the last run, or `null` |
@@ -243,7 +261,7 @@ task.setName("renamed");
 
 ### Manual execution
 
-`task.execute()` runs the task immediately on the calling thread, outside the schedule. It does not change when the next scheduled run happens and never puts the task back in the queue.
+`task.execute()` runs the task immediately on the calling thread, outside the schedule, and never puts the task back in the queue. For an interval task with fixed delay, the next scheduled run is then counted from this manual run; with fixed rate the schedule is kept. A canceled task does not run.
 
 ## Executors and threads
 
@@ -394,7 +412,7 @@ Heartbeat service = new Heartbeat();
 service.start();
 
 service.setInterval(2000);       // takes effect immediately
-service.forceExecute();          // run execute() now and wait (forceExecute(5000) waits up to 5 s)
+service.forceExecute();          // run execute() now and wait; the next run comes one interval later
 service.forceExecuteAsync();     // run execute() as soon as possible, without waiting
 service.shutdown();
 ```
@@ -455,6 +473,19 @@ List<ThreadInfo> all = Debugger.getAllThreadsInfo(true);   // every JVM thread, 
 List<ThreadInfo> deadlocked = Debugger.getDeadLockInfo();  // null when there is no deadlock
 ```
 
+## Performance
+
+Pending tasks are kept in a tree ordered by due time, so `schedule()` and `cancel()` cost O(log n) however many tasks are waiting. Tasks that are due are picked by urgency (lateness x priority weight) at the moment an executor becomes free; only due tasks are examined. This makes the scheduler suitable for global timeouts, where most tasks are canceled before they run.
+
+Measured with `QueuePerformanceTest` and `TimeoutWorkloadTest` (Java 21, Linux):
+
+| Pending tasks | Add | Cancel (random order) |
+| --- | --- | --- |
+| 10,000 | ~2.8 µs | ~1.4 µs |
+| 100,000 | ~2.2 µs | ~1.7 µs |
+
+With 50,000 timeouts pending, four threads added and canceled about 330,000 timeouts per second while 20 interval tasks kept their rate.
+
 ## Thread safety and pitfalls
 
 - Every public method is thread-safe and can be called from any thread, including from inside tasks.
@@ -507,10 +538,10 @@ On Windows, use `;` instead of `:` in the classpath. In NetBeans, open *Test Pac
 Tests live in `test/`, in the same packages as the classes they test (`github.alexozk.scheduler`, `github.alexozk.service`). Each `*Test` class is a standalone program with its own `main`: it returns normally when it passes and throws (or exits with a non-zero code) when it fails. `RunAllTests` (in `test/github/alexozk/scheduler`) finds every `*Test` class on the classpath, runs each one in its own JVM with a timeout, and prints its position, what is running, and whether it passed, with the error when it did not:
 
 ```
-[ 5/33] github.alexozk.scheduler.EdgeCasesTest .................... PASS    8.6 s
-[ 6/33] github.alexozk.scheduler.ErrorHandlingTest ................ FAIL    0.8 s     java.lang.AssertionError: ...
+[ 9/52] github.alexozk.scheduler.EdgeCasesTest .................... PASS    8.6 s
+[10/52] github.alexozk.scheduler.ErrorHandlingTest ................ FAIL    0.8 s     java.lang.AssertionError: ...
 ...
-Summary: 33 passed, 0 failed, 0 timed out, 33 total in 2 min 45 s
+Summary: 52 passed, 0 failed, 0 timed out, 52 total in 3 min 40 s
 ```
 
 Options: `-v` shows the output of every test, `-t SECONDS` changes the timeout per test (default 180).

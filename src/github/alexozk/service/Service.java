@@ -159,7 +159,9 @@ public abstract class Service<T> extends Scheduler {
 
     /**
      * Runs {@link #execute()} now, outside the regular schedule, and waits for it
-     * to finish. The regular schedule is not changed.
+     * to finish. The next regular run is then counted from this run (one
+     * interval later), unless the main task uses
+     * {@link github.alexozk.scheduler.Task#setFixedRate(boolean) fixed rate}.
      *
      * @throws InterruptedException if the calling thread is interrupted while
      * waiting
