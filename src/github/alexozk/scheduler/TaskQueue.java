@@ -7,8 +7,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
@@ -18,11 +19,16 @@ import java.util.TreeSet;
  * Tasks that are not due yet are kept in a {@link TreeSet} ordered by
  * {@code (due time, priority descending, id)}, so adding and removing (for
  * example canceling a timeout) cost O(log n), however many tasks are waiting.
- * When tasks become due they move to a separate "ready" set. The next task to
+ * When tasks become due they move to a separate "ready" area. The next task to
  * run is the ready task with the highest urgency computed at that moment
  * ({@code lateness x (1 + ln(1 + priority))}, see {@link Task#compareKeys}):
- * urgency changes with time, so it cannot be a key of the tree. Only ready
- * tasks are examined, never the tasks that are due later.
+ * urgency changes with time, so it cannot be a key of a single tree. But among
+ * tasks with the same priority the weight is the same, so the earliest due is
+ * always the most urgent and that order never changes. Ready tasks are
+ * therefore grouped by priority, each group a tree ordered by due time, and
+ * picking the next task only compares the first task of each group: O(number of
+ * distinct priorities), not O(ready tasks). A burst of 100,000 tasks due at
+ * once costs O(log n) per task.
  * <p>
  * Each entry keeps a snapshot of the task's due time taken when it was added,
  * so the tree stays consistent while the task changes. Every change of a
@@ -61,7 +67,7 @@ final class TaskQueue implements Iterable<Task> {
         final long id;
 
         /**
-         * {@code true} once the entry moved from the tree to the ready set.
+         * {@code true} once the entry moved from the tree to the ready groups.
          */
         boolean ready;
 
@@ -99,9 +105,20 @@ final class TaskQueue implements Iterable<Task> {
     private final TreeSet<Entry> future = new TreeSet<>(FUTURE_ORDER);
 
     /**
-     * Tasks that are due, waiting for an executor.
+     * Order inside a group of ready tasks with the same priority: earliest due
+     * first (the most urgent), then the id.
      */
-    private final LinkedHashSet<Entry> ready = new LinkedHashSet<>();
+    private static final Comparator<Entry> READY_ORDER = (a, b) -> {
+        if (a.due != b.due) {
+            return Long.compare(a.due, b.due);
+        }
+        return Long.compare(a.id, b.id);
+    };
+
+    /**
+     * Tasks that are due, waiting for an executor, grouped by priority.
+     */
+    private final TreeMap<Integer, TreeSet<Entry>> ready = new TreeMap<>();
 
     /**
      * Every queued task and its entry.
@@ -139,7 +156,11 @@ final class TaskQueue implements Iterable<Task> {
             return false;
         }
         if (entry.ready) {
-            ready.remove(entry);
+            TreeSet<Entry> group = ready.get(entry.priority);
+            group.remove(entry);
+            if (group.isEmpty()) {
+                ready.remove(entry.priority);
+            }
         } else {
             future.remove(entry);
         }
@@ -172,7 +193,7 @@ final class TaskQueue implements Iterable<Task> {
 
     /**
      * Moves the tasks that are due at {@code now} from the tree to the ready
-     * set. Only the first entries of the tree are looked at.
+     * groups. Only the first entries of the tree are looked at.
      *
      * @param now the current time
      */
@@ -180,7 +201,7 @@ final class TaskQueue implements Iterable<Task> {
         while (!future.isEmpty() && future.first().due <= now) {
             Entry entry = future.pollFirst();
             entry.ready = true;
-            ready.add(entry);
+            ready.computeIfAbsent(entry.priority, p -> new TreeSet<>(READY_ORDER)).add(entry);
         }
     }
 
@@ -195,12 +216,13 @@ final class TaskQueue implements Iterable<Task> {
     Task peek(long now) {
         promote(now);
         if (!ready.isEmpty()) {
+            // the first task of each priority group is that group's most urgent one
             Task best = null;
             Task.SortKey bestKey = null;
-            for (Entry entry : ready) {
-                Task.SortKey key = entry.task.sortKey(now);
+            for (TreeSet<Entry> group : ready.values()) {
+                Task.SortKey key = group.first().task.sortKey(now);
                 if (best == null || Task.compareKeys(key, bestKey) < 0) {
-                    best = entry.task;
+                    best = key.task;
                     bestKey = key;
                 }
             }
@@ -232,9 +254,11 @@ final class TaskQueue implements Iterable<Task> {
      */
     List<Task> snapshot(long now) {
         promote(now);
-        List<Task.SortKey> due = new ArrayList<>(ready.size());
-        for (Entry entry : ready) {
-            due.add(entry.task.sortKey(now));
+        List<Task.SortKey> due = new ArrayList<>();
+        for (Map.Entry<Integer, TreeSet<Entry>> group : ready.entrySet()) {
+            for (Entry entry : group.getValue()) {
+                due.add(entry.task.sortKey(now));
+            }
         }
         due.sort(Task::compareKeys);
         List<Task> list = new ArrayList<>(entries.size());

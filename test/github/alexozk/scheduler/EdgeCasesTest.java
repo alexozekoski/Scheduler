@@ -66,7 +66,8 @@ public class EdgeCasesTest {
         AtomicInteger catches = new AtomicInteger(), nullCatch = new AtomicInteger();
         Scheduler s = new Scheduler("Err", 4);
         s.start();
-        Task t = s.scheduleAtInterval((Task tk) -> {
+        // create, attach onCatch, then schedule: no run can happen before the handler exists
+        Task t = s.createUnscheduledTask((Task tk) -> {
             sleep(2);
             throw new RuntimeException("boom");
         }, 0, 1);
@@ -76,6 +77,7 @@ public class EdgeCasesTest {
                 nullCatch.incrementAndGet();
             }
         });
+        t.schedule();
         sleep(100);
         for (int i = 0; i < 20; i++) {
             new Thread(() -> {

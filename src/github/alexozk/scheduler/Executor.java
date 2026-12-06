@@ -56,6 +56,33 @@ public abstract class Executor implements Runnable {
     private final int position;
 
     /**
+     * {@code true} for an executor added on demand by a dynamic scheduler: it
+     * retires by itself after being idle for the scheduler's idle timeout.
+     */
+    private volatile boolean temporary = false;
+
+    /**
+     * When this executor last became idle (no task), in milliseconds of the
+     * scheduler clock.
+     */
+    private volatile long idleSince = TimeSource.now();
+
+    /**
+     * {@code true} once the executor thread has entered its loop. A dynamic
+     * scheduler starts a new executor only when no other executor is still
+     * starting, so a burst does not start one thread per queued task.
+     */
+    private volatile boolean online = false;
+
+    /**
+     * {@code true} while this executor runs task code: from right before a task
+     * body starts until it returns, and while the task callbacks run. The
+     * bookkeeping around a run does not count, so a dynamic scheduler does not
+     * add executors just because the others are waiting for its lock.
+     */
+    private volatile boolean working = false;
+
+    /**
      * Creates an executor for a scheduler.
      *
      * @param scheduler the owning scheduler
@@ -159,9 +186,17 @@ public abstract class Executor implements Runnable {
     @Override
     public void run() {
         try {
+            online = true;
+            try {
+                // a dynamic scheduler may now start the next executor, if tasks are waiting
+                scheduler.onExecutorOnline(this);
+            } catch (Throwable ex) {
+                ex.printStackTrace();
+            }
             while (runnig) {
                 Task t = null;
                 boolean ready = false;
+                boolean idleTooLong = false;
                 long generation = -1;
                 try {
                     synchronized (this) {
@@ -172,7 +207,17 @@ public abstract class Executor implements Runnable {
                             }
                             t = this.task;
                             if (t == null) {
-                                wait();
+                                if (temporary) {
+                                    // a temporary executor waits for work only until its idle timeout
+                                    long left = scheduler.getDynamicIdleTimeout() - (TimeSource.now() - idleSince);
+                                    if (left <= 0) {
+                                        idleTooLong = true;
+                                        break;
+                                    }
+                                    wait(left);
+                                } else {
+                                    wait();
+                                }
                                 continue;
                             }
                             long delay = t.getDelaySystemTime();
@@ -192,21 +237,32 @@ public abstract class Executor implements Runnable {
                     }
                     continue;
                 }
+                if (idleTooLong) {
+                    // asked outside this executor's lock (lock order is Scheduler -> Executor);
+                    // the scheduler retires it only if it is still idle
+                    scheduler.retireIdleExecutor(this);
+                    continue;
+                }
                 // once inExecution is set, the task is always executed, even if
                 // a shutdown arrives in the meantime (otherwise it would be
                 // abandoned without being run or canceled)
                 if (!ready) {
                     break;
                 }
+                // dynamic scheduler: this executor is now busy; make sure another one is
+                // free for the next due task (cheap check; no-op when not dynamic)
+                beginWork();
                 try {
-                    t.execute(generation);
+                    t.execute(generation, this);
                 } catch (Throwable ex) {
                     // Throwable, so an Error does not kill the executor thread
                     ex.printStackTrace();
                 } finally {
                     synchronized (this) {
+                        working = false;
                         // safe: while inExecution == true nobody replaces this.task
                         this.task = null;
+                        idleSince = TimeSource.now();
                         this.inExecution = false;
                     }
                 }
@@ -244,6 +300,7 @@ public abstract class Executor implements Runnable {
             return false;
         }
         this.task = null;
+        idleSince = TimeSource.now();
         notifyAll();
         return true;
     }
@@ -315,6 +372,52 @@ public abstract class Executor implements Runnable {
     }
 
     /**
+     * Marks this executor as running task code and lets a dynamic scheduler
+     * make sure another executor is free. Called by the executor thread right
+     * before a task body and before task callbacks.
+     */
+    void beginWork() {
+        try {
+            scheduler.onExecutorBusy(this); // marks this executor as working
+        } catch (Throwable ex) {
+            working = true;
+            ex.printStackTrace();
+        }
+    }
+
+    /**
+     * Sets the working mark. Called by the scheduler, under its lock in dynamic
+     * mode, right before it checks whether another executor is free.
+     */
+    void markWorking() {
+        working = true;
+    }
+
+    /**
+     * Marks this executor as no longer running task code. Called by the
+     * executor thread when a task body or its callbacks return.
+     */
+    void endWork() {
+        working = false;
+    }
+
+    /**
+     * {@return {@code true} while this executor runs task code (a task body or
+     * its callbacks); the bookkeeping around a run does not count}
+     */
+    boolean isWorking() {
+        return working;
+    }
+
+    /**
+     * {@return {@code true} once the executor thread is running its loop;
+     * {@code false} while the thread is still starting}
+     */
+    boolean isOnline() {
+        return online;
+    }
+
+    /**
      * {@return the slot index of this executor in the scheduler}
      */
     public int getPosition() {
@@ -333,6 +436,7 @@ public abstract class Executor implements Runnable {
         }
         Task task = this.task;
         this.task = null;
+        idleSince = TimeSource.now();
         notifyAll();
         return task;
     }
@@ -343,6 +447,48 @@ public abstract class Executor implements Runnable {
      */
     public synchronized void retire() {
         this.retiring = true;
+        notifyAll();
+    }
+
+    /**
+     * {@return {@code true} if this executor was added on demand by a dynamic
+     * scheduler and retires by itself when idle}
+     */
+    public boolean isTemporary() {
+        return temporary;
+    }
+
+    /**
+     * Marks this executor as temporary. Called by the scheduler before the
+     * thread starts.
+     *
+     * @param temporary {@code true} for an on-demand executor
+     */
+    void setTemporary(boolean temporary) {
+        this.temporary = temporary;
+    }
+
+    /**
+     * {@return when this executor last became idle, in milliseconds of the
+     * scheduler clock}
+     */
+    long getIdleSince() {
+        return idleSince;
+    }
+
+    /**
+     * Restarts the idle time count, so the executor waits a full idle timeout
+     * again (used to keep the last free executor of a dynamic scheduler).
+     */
+    void resetIdle() {
+        idleSince = TimeSource.now();
+    }
+
+    /**
+     * Wakes the executor so it re-checks its state (for example after the idle
+     * timeout changed).
+     */
+    synchronized void wakeUp() {
         notifyAll();
     }
 

@@ -15,7 +15,9 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
@@ -43,6 +45,9 @@ import java.util.stream.Stream;
  *   filter       run only tests whose name contains one of these words (case-insensitive)
  *   -v           show the output of every test while it runs
  *   -t SECONDS   timeout per test (default 180)
+ *   -r N         run the whole suite N times (default 1) and summarize, for every
+ *                test, how many rounds passed and its min/average/max time, to find
+ *                intermittent failures and timing variation
  * </pre>
  * The process exits with 0 when every test passes, 1 when any test fails and
  * 2 when no test is found.
@@ -55,6 +60,7 @@ public class RunAllTests {
 
     private static boolean verbose = false;
     private static long timeoutSeconds = 180;
+    private static int rounds = 1;
 
     /** Result of one test run. */
     private static final class Result {
@@ -98,6 +104,9 @@ public class RunAllTests {
                 case "-t":
                     timeoutSeconds = Long.parseLong(args[++i]);
                     break;
+                case "-r":
+                    rounds = Math.max(1, Integer.parseInt(args[++i]));
+                    break;
                 default:
                     filters.add(args[i].toLowerCase(Locale.ROOT));
             }
@@ -119,47 +128,64 @@ public class RunAllTests {
         int width = String.valueOf(total).length();
         int nameWidth = tests.stream().mapToInt(String::length).max().orElse(0);
         System.out.println("Running " + total + " test" + (total == 1 ? "" : "s")
+                + (rounds > 1 ? ", " + rounds + " rounds" : "")
                 + " (each in its own JVM, timeout " + timeoutSeconds + " s per test)");
-        System.out.println();
 
-        List<Result> results = new ArrayList<>();
-        long start = System.currentTimeMillis();
-        for (int i = 0; i < total; i++) {
-            String position = String.format("[%" + width + "d/%d]", i + 1, total);
-            String name = tests.get(i);
-            // one line per test: position and name while it runs, then the result on the same line
-            String label = position + " " + name + " " + dots(nameWidth - name.length() + 3) + " ";
-            if (verbose) {
-                System.out.println(position + " " + name);
-            } else {
-                System.out.print(label);
-                System.out.flush();
-            }
-            Result r = run(name);
-            results.add(r);
-            String outcome = pad(r.status(), 7) + " " + (r.passed ? duration(r.millis) : pad(duration(r.millis), 8) + "  " + r.shortError());
-            System.out.println(verbose ? label + outcome : outcome);
-            if (!r.passed) {
-                printFailure(r);
-            }
+        // all results of every round, per test, in suite order
+        Map<String, List<Result>> history = new LinkedHashMap<>();
+        for (String name : tests) {
+            history.put(name, new ArrayList<>());
         }
-        long elapsed = System.currentTimeMillis() - start;
-
-        long passed = results.stream().filter(r -> r.passed).count();
-        long timedOut = results.stream().filter(r -> r.timedOut).count();
-        long failed = total - passed - timedOut;
-        System.out.println();
-        System.out.println("Summary: " + passed + " passed, " + failed + " failed, " + timedOut + " timed out, "
-                + total + " total in " + duration(elapsed));
-        if (passed < total) {
-            System.out.println("Not passing:");
-            for (Result r : results) {
+        long start = System.currentTimeMillis();
+        boolean allPassed = true;
+        for (int round = 1; round <= rounds; round++) {
+            System.out.println();
+            if (rounds > 1) {
+                System.out.println("Round " + round + "/" + rounds);
+            }
+            List<Result> results = new ArrayList<>();
+            long roundStart = System.currentTimeMillis();
+            for (int i = 0; i < total; i++) {
+                String position = String.format("[%" + width + "d/%d]", i + 1, total);
+                String name = tests.get(i);
+                // one line per test: position and name while it runs, then the result on the same line
+                String label = position + " " + name + " " + dots(nameWidth - name.length() + 3) + " ";
+                if (verbose) {
+                    System.out.println(position + " " + name);
+                } else {
+                    System.out.print(label);
+                    System.out.flush();
+                }
+                Result r = run(name);
+                results.add(r);
+                history.get(name).add(r);
+                String outcome = pad(r.status(), 7) + " " + (r.passed ? duration(r.millis) : pad(duration(r.millis), 8) + "  " + r.shortError());
+                System.out.println(verbose ? label + outcome : outcome);
                 if (!r.passed) {
-                    System.out.println("  " + pad(r.status(), 7) + " " + r.name + ": " + r.shortError());
+                    printFailure(r);
+                }
+            }
+            long elapsed = System.currentTimeMillis() - roundStart;
+            long passed = results.stream().filter(r -> r.passed).count();
+            long timedOut = results.stream().filter(r -> r.timedOut).count();
+            long failed = total - passed - timedOut;
+            allPassed &= passed == total;
+            System.out.println();
+            System.out.println((rounds > 1 ? "Round " + round + " summary: " : "Summary: ") + passed + " passed, " + failed + " failed, "
+                    + timedOut + " timed out, " + total + " total in " + duration(elapsed));
+            if (passed < total) {
+                System.out.println("Not passing:");
+                for (Result r : results) {
+                    if (!r.passed) {
+                        System.out.println("  " + pad(r.status(), 7) + " " + r.name + ": " + r.shortError());
+                    }
                 }
             }
         }
-        System.exit(passed == total ? 0 : 1);
+        if (rounds > 1) {
+            printRoundsSummary(history, nameWidth, System.currentTimeMillis() - start);
+        }
+        System.exit(allPassed ? 0 : 1);
     }
 
     /**
@@ -320,6 +346,36 @@ public class RunAllTests {
         if (!details.isEmpty()) {
             details.forEach(System.out::println);
             System.out.println();
+        }
+    }
+
+    /**
+     * Prints, for every test, how many rounds passed and its min/average/max
+     * time, with the tests that failed at least once listed first.
+     */
+    private static void printRoundsSummary(Map<String, List<Result>> history, int nameWidth, long elapsed) {
+        System.out.println();
+        System.out.println("All " + rounds + " rounds in " + duration(elapsed) + " (passed/rounds, min / average / max time):");
+        List<String> flaky = new ArrayList<>();
+        for (Map.Entry<String, List<Result>> e : history.entrySet()) {
+            List<Result> list = e.getValue();
+            long passed = list.stream().filter(r -> r.passed).count();
+            long min = list.stream().mapToLong(r -> r.millis).min().orElse(0);
+            long max = list.stream().mapToLong(r -> r.millis).max().orElse(0);
+            double avg = list.stream().mapToLong(r -> r.millis).average().orElse(0);
+            String line = String.format(Locale.ROOT, "  %s %s %d/%d   %6.1f / %6.1f / %6.1f s",
+                    e.getKey(), dots(nameWidth - e.getKey().length() + 3), passed, list.size(), min / 1000.0, avg / 1000.0, max / 1000.0);
+            if (passed < list.size()) {
+                flaky.add(line + "   <-- failed " + (list.size() - passed) + "x");
+            } else {
+                System.out.println(line);
+            }
+        }
+        if (!flaky.isEmpty()) {
+            System.out.println("Failed in at least one round:");
+            flaky.forEach(System.out::println);
+        } else {
+            System.out.println("Every test passed in every round.");
         }
     }
 

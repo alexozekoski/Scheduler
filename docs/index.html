@@ -285,6 +285,16 @@ task.setName("renamed");</code></pre>
 pool.setExecutors(8);   // grow: new executors start immediately
 pool.setExecutors(2);   // shrink gracefully: running tasks finish first</code></pre>
 
+        <h3 id="dynamic">Dynamic executors</h3>
+        <p>A dynamic scheduler keeps its permanent executors and adds temporary ones when tasks are due and every executor is busy, up to <code>maxExecutor</code> (-1, the default, means no limit). Temporary executors retire after being idle for the idle timeout (30 s by default).</p>
+<pre><code class="java">Scheduler scheduler = new Scheduler("Workers");   // 1 permanent executor
+scheduler.setDynamic(true);
+scheduler.setMaxExecutor(8);                      // -1 = no limit
+scheduler.setDynamicIdleTimeout(10_000);          // retire after 10 s idle
+scheduler.start();</code></pre>
+        <p>Executors are added only for tasks that are already due and waiting, never for tasks due later, so pending timeouts never create threads; idle executors are reused by the next burst. One executor is always kept free, so a task that becomes due while the others are busy starts on time. The permanent executors are always kept.</p>
+        <p>An executor counts as busy only while it runs task code (the body or its callbacks), and new executors start one at a time. A burst of short tasks therefore keeps the pool small (a million tiny tasks used at most 8 executors), while tasks that block make it grow. Only one executor waits for tasks due later: a permanent one when it is free, otherwise a single temporary one, so pending timeouts never keep temporary executors alive. Without a limit, tasks that block at the same instant each get an executor; set <code>maxExecutor</code> when many can block at once.</p>
+
         <h3 id="virtual">Virtual threads</h3>
 <pre><code class="java">Scheduler scheduler = new Scheduler(true);   // or new Scheduler("Name", 4, true)
 scheduler.isVirtualThread();                 // false on Java &lt; 21 or when disabled
@@ -453,6 +463,7 @@ Task t2 = scheduler.schedule((Runnable) () -&gt; compute(), 1000);</code></pre>
             <tr class="group"><th colspan="2" scope="rowgroup">Threads</th></tr>
             <tr><td><code>setExecutors(int)</code></td><td>Grow or shrink the executor pool, also while running</td></tr>
             <tr><td><code>setDaemon(boolean)</code>, <code>isDaemon()</code></td><td>Daemon executor threads; set before <code>start()</code></td></tr>
+            <tr><td><code>setDynamic(boolean)</code>, <code>setMaxExecutor(int)</code>, <code>setDynamicIdleTimeout(long)</code></td><td>Add temporary executors on demand, up to a limit (-1 = none), removed when idle</td></tr>
             <tr><td><code>isVirtualThread()</code>, <code>isSingleThread()</code>, <code>isMultiThread()</code></td><td>Thread configuration</td></tr>
             <tr><td><code>getExecutors()</code>, <code>getExecutor(Task)</code></td><td>Executor threads; the executor running a task</td></tr>
             <tr><td><code>isThreadExecutor(Thread)</code>, <code>isCurrentThreadExecutor()</code></td><td>Whether a thread belongs to this scheduler</td></tr>
@@ -549,7 +560,24 @@ javac -cp lib/gson-2.8.6.jar -d out $(find src test -name "*.java")
 java -cp lib/gson-2.8.6.jar:out github.alexozk.scheduler.RunAllTests                 # every test
 java -cp lib/gson-2.8.6.jar:out github.alexozk.scheduler.RunAllTests daemon shutdown # only matching names</code></pre>
         <p>On Windows, use <code>;</code> instead of <code>:</code> in the classpath. In NetBeans, open <em>Test Packages &gt; github.alexozk.scheduler</em>, right-click <code>RunAllTests.java</code> and choose <em>Run File</em>.</p>
-        <p>Each <code>*Test</code> class in <code>test/</code> is a standalone program in the same package as the class it tests. <code>RunAllTests</code> runs each one in its own JVM with a timeout and reports its position, what is running and whether it passed, with the error when it did not. Use <code>-v</code> to see every test's output and <code>-t SECONDS</code> to change the timeout.</p>
+        <p>Each <code>*Test</code> class in <code>test/</code> is a standalone program in the same package as the class it tests. <code>RunAllTests</code> runs each one in its own JVM with a timeout and reports its position, what is running and whether it passed, with the error when it did not. Use <code>-v</code> to see every test's output, <code>-t SECONDS</code> to change the timeout and <code>-r N</code> to run the suite N times and get, per test, how many rounds passed and its min/average/max time.</p>
+        <p>The burst tests (<code>MixedBurstTest</code>, <code>IntervalBurstTest</code>, <code>NestedSubmitTest</code>, <code>BigBurstTest</code>) run every scenario with 1, 2 and 4 executors and in two dynamic configurations, and check that no task is lost or repeated, nothing runs early or after cancel, interval runs never overlap, and the scheduler settles afterwards.</p>
+
+        <h3 id="verified">Dynamic mode under load</h3>
+        <p>After every scenario the tests require an empty queue, no executor holding a task and the pool back to its minimum (1 or 2 executors), so a temporary executor left alive or a task left waiting makes them fail. Measured on Java 21, Linux:</p>
+        <table>
+          <thead><tr><th scope="col">Dynamic scenario</th><th scope="col">Runs per task</th><th scope="col">Late (p99)</th><th scope="col">Executors at peak</th></tr></thead>
+          <tbody>
+            <tr><td>2,000 interval tasks every 100 ms, fixed delay</td><td>20 of 20</td><td>3 ms</td><td>7</td></tr>
+            <tr><td>The same, fixed rate</td><td>20 to 21</td><td>11 ms</td><td>5 to 8</td></tr>
+            <tr><td>500 interval tasks that each block 20 ms, no limit</td><td>20 of 20</td><td>3 ms</td><td>~240 (fixed delay), 501 (fixed rate: all due at the same instant)</td></tr>
+            <tr><td>20,000 interval tasks every 500 ms</td><td>5</td><td>6 to 21 ms</td><td>6 to 8</td></tr>
+            <tr><td>Interval tasks mixed with 40,000 one-shot tasks</td><td>78,000 runs in all</td><td>7 ms</td><td>7</td></tr>
+            <tr><td>The only permanent executor stuck in a long task</td><td>40 of 40</td><td></td><td>6; 2 while it stays stuck; 1 again ~200 ms after it is free</td></tr>
+          </tbody>
+        </table>
+        <p>In every scenario no run overlapped the previous run of the same task, none started before its interval, no task ran more often than its interval allows, nothing ran after cancel, and no one-shot task was lost or repeated. While the permanent executor was stuck, delayed tasks still ran at most 2 ms late and 300 pending timeouts were neither run nor lost.</p>
+        <p>With a limit the pool cannot always keep up: with at most 8 executors, 500 interval tasks that block 20 ms (about 100 needed at once) ran about 3 times in 4 s instead of ~40, late but without overlaps, early runs or losses. That is the effect of <code>maxExecutor</code>, not a stall. The whole suite (69 tests) passed in three consecutive runs.</p>
       </section>
 
       <footer class="footer">

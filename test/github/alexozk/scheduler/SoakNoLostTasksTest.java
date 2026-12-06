@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.*;
  * Mixes, in parallel: interval and one-shot tasks, priorities, cancellations
  * (from outside and from inside the task), rescheduling, exceptions, Errors, a
  * listener that throws and executor resizing. The load is bounded (at most
- * {@code MAX_LIVE} interval tasks, short work) so that "stalled" means a lost
- * task rather than a queue that is merely overloaded.
+ * {@code MAX_LIVE} interval tasks and {@code MAX_PENDING_ONE_SHOTS} one-shot
+ * tasks waiting, short work) so that "stalled" means a lost task rather than a
+ * queue that is merely overloaded.
  * <p>
  * Usage: {@code java github.alexozk.scheduler.SoakNoLostTasksTest [seconds] [virtual]}
  * (default 15 seconds, platform threads).
@@ -29,6 +30,9 @@ public class SoakNoLostTasksTest {
     }
 
     static final int MAX_LIVE = 150;
+    // bound for one-shot tasks waiting to run: without it, fast producers can queue far more
+    // work than the executors can run, and "stalled" would mean overloaded rather than lost
+    static final int MAX_PENDING_ONE_SHOTS = 2000;
     static final AtomicInteger live = new AtomicInteger();
     static final Map<Task, Info> interval = new ConcurrentHashMap<>();
     static final AtomicInteger concurrentViolations = new AtomicInteger();
@@ -172,6 +176,10 @@ public class SoakNoLostTasksTest {
                 interval.put(t, info);
                 live.incrementAndGet();
             } else if (op < 75) {
+                if (oneShotScheduled.get() - oneShotDone.get() - oneShotCanceled.get() > MAX_PENDING_ONE_SHOTS) {
+                    sleep(1);
+                    continue;
+                }
                 oneShotScheduled.incrementAndGet();
                 Task t = s.schedule((Runnable) () -> { work(r()); oneShotDone.incrementAndGet(); }, r.nextInt(40), r.nextInt(6));
                 oneShots.add(t);

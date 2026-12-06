@@ -261,12 +261,25 @@ public class Task implements Comparable<Task> {
     }
 
     /**
-     * Runs the task.
+     * Runs the task on the calling thread, outside any executor.
      *
      * @param expectedGeneration generation seen by the executor when it
      * picked the task, or -1 for a manual execution
      */
     void execute(long expectedGeneration) {
+        execute(expectedGeneration, null);
+    }
+
+    /**
+     * Runs the task.
+     *
+     * @param expectedGeneration generation seen by the executor when it
+     * picked the task, or -1 for a manual execution
+     * @param runner the executor running the task, or {@code null}: it is told
+     * when the task body returns and before the callbacks run, so a dynamic
+     * scheduler knows which executors are really busy
+     */
+    void execute(long expectedGeneration, Executor runner) {
         final boolean interval;
         final long gen;
         final long due;
@@ -314,6 +327,7 @@ public class Task implements Comparable<Task> {
         // the error of this run is kept in a local variable: the next run
         // clears the 'error' field and could erase it before onCatch runs
         Exception err = null;
+        boolean callbacksAhead = false;
         java.util.ArrayDeque<Task> running = RUNNING_IN_THREAD.get();
         running.push(this);
         long startRun = TimeSource.now();
@@ -328,6 +342,9 @@ public class Task implements Comparable<Task> {
             error = err;
         } finally {
             long endRun = TimeSource.now();
+            if (runner != null) {
+                runner.endWork(); // the bookkeeping below is not task code
+            }
             synchronized (this) {
                 this.executionTime = endRun - startRun;
                 executions++;
@@ -369,20 +386,29 @@ public class Task implements Comparable<Task> {
                 // from now on is left for this thread, so it does not run twice
                 catchPending = err != null;
                 finallyPending = true;
+                callbacksAhead = err != null || runFinally != null;
                 notifyAll();
             }
         }
 
-        if (err != null) {
-            executeCatch(err, true);
-            try {
-                scheduler.onError(this, err);
-            } catch (Throwable ex) {
-                ex.printStackTrace();
+        if (runner != null && callbacksAhead) {
+            runner.beginWork(); // callbacks are task code: they may block like the body
+        }
+        try {
+            if (err != null) {
+                executeCatch(err, true);
+                try {
+                    scheduler.onError(this, err);
+                } catch (Throwable ex) {
+                    ex.printStackTrace();
+                }
+            }
+            executeFinally(true);
+        } finally {
+            if (runner != null && callbacksAhead) {
+                runner.endWork();
             }
         }
-        executeFinally(true);
-
     }
 
     /**

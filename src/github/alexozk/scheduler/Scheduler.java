@@ -7,10 +7,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
@@ -37,6 +37,15 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * scheduler.shutdown();
  * }</pre>
+ *
+ * <h2>Dynamic executors</h2>
+ * With {@link #setDynamic(boolean)} the scheduler adds temporary executors when
+ * tasks are due and every executor is busy, up to {@link #setMaxExecutor(int)}
+ * (-1, the default, means no limit), and removes them after they are idle for
+ * {@link #setDynamicIdleTimeout(long)}. The permanent executors are always
+ * kept. An executor counts as busy only while it runs task code, and new
+ * executors start one at a time, so a burst of short tasks keeps the pool
+ * small while tasks that block make it grow.
  *
  * <h2>Fixed delay or fixed rate</h2>
  * {@code scheduleAtInterval} counts each interval from the actual start of the
@@ -130,9 +139,15 @@ public class Scheduler {
     private volatile boolean shutdownOnCompleteAllTasks = false;
 
     /**
-     * Log of the last {@link #logSize} completed tasks.
+     * Log of the last {@link #logSize} completed tasks, oldest first. A
+     * circular array: adding at the end and dropping the oldest are both O(1),
+     * with no node allocated per entry. Only used while holding the lock.
+     * <p>
+     * Each entry is a snapshot ({@link Task#toJson()}) taken when the run ended:
+     * an interval task runs many times, and keeping the {@link Task} itself made
+     * every entry of it show the values of its latest run (the same line repeated).
      */
-    private volatile LinkedList<Task> tasksCompleted = new LinkedList();
+    private final ArrayDeque<JsonObject> tasksCompleted = new ArrayDeque<>();
 
     /**
      * Maximum size of {@link #tasksCompleted}.
@@ -158,6 +173,40 @@ public class Scheduler {
      * {@code true} if platform executor threads are created as daemon threads.
      */
     private volatile boolean daemon;
+
+    /**
+     * {@code true} to add temporary executors on demand (see
+     * {@link #setDynamic(boolean)}).
+     */
+    private volatile boolean dynamic = false;
+
+    /**
+     * Upper limit of executors in dynamic mode, or -1 for no limit.
+     */
+    private volatile int maxExecutor = -1;
+
+    /**
+     * How long, in milliseconds, a temporary executor may stay idle before it
+     * retires.
+     */
+    private volatile long dynamicIdleTimeout = 30_000;
+
+    /**
+     * Number of temporary executors started by the dynamic mode (guarded by
+     * the lock).
+     */
+    private long temporaryExecutorsStarted = 0;
+
+    /**
+     * Number of temporary executors retired by the dynamic mode (guarded by the
+     * lock).
+     */
+    private long temporaryExecutorsRetired = 0;
+
+    /**
+     * Largest number of executors alive at the same time (guarded by the lock).
+     */
+    private int peakExecutors = 0;
 
     /**
      * {@code true} once {@link #start()} has been called.
@@ -400,9 +449,11 @@ public class Scheduler {
      * Creates (but does not start) the executor and thread for a slot.
      *
      * @param index the slot index
+     * @param temporary {@code true} for an on-demand executor of a dynamic
+     * scheduler
      * @return the new executor
      */
-    private Executor createExecutorTask(int index) {
+    private Executor createExecutorTask(int index, boolean temporary) {
         Executor executorTask = new Executor(this, index) {
             @Override
             public void onCompleteExecution() {
@@ -428,17 +479,30 @@ public class Scheduler {
             executor.setName(getExecutorName(index));
         }
         executorTask.setThread(executor);
+        executorTask.setTemporary(temporary);
         return executorTask;
+    }
+
+    /**
+     * Creates and starts a permanent executor in a slot, growing the slot array
+     * if needed.
+     *
+     * @param index the slot index
+     */
+    private void startExecutorAt(int index) {
+        startExecutorAt(index, false);
     }
 
     /**
      * Creates and starts an executor in a slot, growing the slot array if needed.
      *
      * @param index the slot index
+     * @param temporary {@code true} for an on-demand executor that retires when
+     * idle
      */
-    private void startExecutorAt(int index) {
+    private void startExecutorAt(int index, boolean temporary) {
         ensureExecutorCapacity(index + 1);
-        Executor executorTask = createExecutorTask(index);
+        Executor executorTask = createExecutorTask(index, temporary);
         executors[index] = executorTask;
         try {
             executorTask.getThread().start();
@@ -475,6 +539,164 @@ public class Scheduler {
     }
 
     /**
+     * {@return the number of permanent executors that accept tasks (temporary
+     * executors of a dynamic scheduler are not counted)}
+     */
+    private synchronized int getPermanentExecutorCount() {
+        int count = 0;
+        for (Executor executor : executors) {
+            if (executor != null && executor.isAcceptingTasks() && !executor.isTemporary()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Checks, in one pass over the executors, whether a dynamic scheduler may
+     * add one more executor now: the executor limit allows it and no executor
+     * is still starting. Starting one thread at a time keeps a burst of short
+     * tasks from creating one thread per queued task: by the time the new
+     * thread runs, earlier executors have usually finished and take the rest
+     * of the queue. Under sustained load the pool still grows, one executor
+     * per thread start. Must be called while holding the lock.
+     *
+     * @return {@code true} if a temporary executor may be started now
+     */
+    private boolean canAddDynamicExecutor() {
+        int active = 0;
+        int permanent = 0;
+        for (Executor ex : executors) {
+            if (ex == null || !ex.isAcceptingTasks()) {
+                continue;
+            }
+            if (!ex.isOnline()) {
+                return false; // the executor being started will ask again once it runs
+            }
+            active++;
+            if (!ex.isTemporary()) {
+                permanent++;
+            }
+        }
+        int max = maxExecutor;
+        return max < 0 || active < Math.max(max, permanent);
+    }
+
+    /**
+     * Called by an executor when its thread enters its loop. In dynamic mode,
+     * tasks that became due while it was starting are dispatched, which may
+     * start the next executor; without dynamic mode it returns at once.
+     *
+     * @param executor the executor that is now running
+     */
+    void onExecutorOnline(Executor executor) {
+        if (!dynamic) {
+            return;
+        }
+        synchronized (this) {
+            if (!dynamic || !started || isShutdown) {
+                return;
+            }
+            dispatchQueuedTasks();
+        }
+    }
+
+    /**
+     * Starts a temporary executor in the first free slot. Starting a thread is
+     * the expensive part, so this is only called when a due task is waiting
+     * and no executor can take it. Must be called while holding the lock.
+     *
+     * @return the new, idle executor
+     */
+    private Executor startTemporaryExecutor() {
+        int slot = findFreeExecutorSlot();
+        if (slot < 0) {
+            slot = executors.length;
+        }
+        startExecutorAt(slot, true);
+        temporaryExecutorsStarted++;
+        peakExecutors = Math.max(peakExecutors, getActiveExecutorCount());
+        return executors[slot];
+    }
+
+    /**
+     * {@return {@code true} if some executor that accepts tasks is not running
+     * task code, so it can take the next due task at once. An executor that has
+     * finished a task body and is only doing the bookkeeping of the run counts
+     * as free: it asks for the next task right after. Must be called while
+     * holding the lock}
+     *
+     * @param except an executor to ignore, or {@code null}
+     */
+    private boolean hasFreeExecutor(Executor except) {
+        for (Executor ex : executors) {
+            if (ex != null && ex != except && ex.isAcceptingTasks() && !ex.isWorking()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Called by an executor right before it runs task code (a task body or its
+     * callbacks). In dynamic mode it keeps one executor free: if none is left, a
+     * temporary executor is started (within {@link #getMaxExecutor()}); then the
+     * next task is handed to a free executor, so a task that becomes due while
+     * all the others are busy starts on time instead of waiting for one of them.
+     * The executor is marked busy here, under the lock, so the last executor to
+     * check always sees every other busy one, while executors still waiting for
+     * the lock count as free (they check right after). Without dynamic mode it
+     * only marks the executor and returns.
+     *
+     * @param executor the executor that is about to run task code, or
+     * {@code null}
+     */
+    void onExecutorBusy(Executor executor) {
+        if (!dynamic) {
+            if (executor != null) {
+                executor.markWorking();
+            }
+            return;
+        }
+        synchronized (this) {
+            if (executor != null) {
+                executor.markWorking();
+            }
+            if (!dynamic || !started || isShutdown) {
+                return;
+            }
+            if (!hasFreeExecutor(executor) && canAddDynamicExecutor()) {
+                startTemporaryExecutor();
+            }
+            // a free executor takes (and waits for) the next task, so it starts on time
+            dispatchQueuedTasks();
+        }
+    }
+
+    /**
+     * Called by a temporary executor that has been idle for the idle timeout.
+     * It is retired only if it is still idle: the check happens under the
+     * scheduler lock, so it cannot race with a task being offered to it.
+     *
+     * @param executor the idle temporary executor
+     */
+    synchronized void retireIdleExecutor(Executor executor) {
+        if (!executor.isTemporary() || !executor.isAcceptingTasks() || executor.getTask() != null || executor.isInExecution()) {
+            return;
+        }
+        if (TimeSource.now() - executor.getIdleSince() < dynamicIdleTimeout) {
+            return; // the timeout was raised meanwhile
+        }
+        if (dynamic && !hasFreeExecutor(executor)) {
+            // the last free executor stays, so a task that becomes due can start at once
+            executor.resetIdle();
+            return;
+        }
+        executor.retire();
+        temporaryExecutorsRetired++;
+    }
+
+    /**
      * Single point where tasks are handed to executors. It is called every time
      * something enters the queue (new task, re-queued interval, displaced task,
      * retired executor, cancellation), so an idle executor never sits still while
@@ -484,16 +706,30 @@ public class Scheduler {
         if (!started || isShutdown) {
             return;
         }
+        if (dynamic) {
+            reclaimFutureTasksFromTemporaries();
+        }
         Task[] displaced = new Task[1];
         // each pass places one task on an executor; a placement can displace a less urgent
         // waiting task, which can displace another: bounded by the executors, not the queue
         int guard = executors.length * (executors.length + 2) + 1;
         while (!tasks.isEmpty() && guard-- > 0) {
             // the most urgent due task (urgency computed now), or the next one to become due
-            Task head = tasks.peek(TimeSource.now());
+            long now = TimeSource.now();
+            Task head = tasks.peek(now);
             Executor target = pickExecutorFor(head);
             if (target == null) {
-                return;
+                // dynamic: a task is due and every executor is running task code -> add a
+                // temporary executor. Tasks that are not due yet never add executors, and
+                // neither does a due task while an executor is free (holding a due task it
+                // has not started yet, or finishing a run): when that one starts its next
+                // task, onExecutorBusy() adds an executor if none is free. Otherwise a burst
+                // of short tasks would start one thread per queued task while the CPU is busy
+                if (!dynamic || head.getDelaySystemTime(now) > 0 || hasFreeExecutor(null) || !canAddDynamicExecutor()) {
+                    return;
+                }
+                target = startTemporaryExecutor();
+                guard += executors.length + 2;
             }
             tasks.remove(head);
             if (target.offerTask(head, displaced)) {
@@ -515,14 +751,34 @@ public class Scheduler {
      * @return the chosen executor, or {@code null} if none can take it
      */
     private Executor pickExecutorFor(Task task) {
+        // dynamic: only one executor waits for tasks due later, so the other temporary
+        // executors stay idle and retire (an executor holding a task until it is due is
+        // never idle). A permanent executor waits for them when one can; otherwise a single
+        // temporary one does. When the waiting task starts, onExecutorBusy() hands the next
+        // one to a free executor.
+        boolean keepOffTemporaries = false;
+        boolean noIdleExecutor = false;
+        if (dynamic && task.getDelaySystemTime() > 0) {
+            if (permanentCanHold()) {
+                keepOffTemporaries = true;
+            } else {
+                noIdleExecutor = isWaitingForLaterTask();
+            }
+        }
         Executor candidate = null;
         Task candidateTask = null;
         for (Executor ex : executors) {
             if (ex == null || !ex.isAcceptingTasks() || ex.isInExecution()) {
                 continue;
             }
+            if (keepOffTemporaries && ex.isTemporary()) {
+                continue;
+            }
             Task current = ex.getTask();
             if (current == null) {
+                if (noIdleExecutor) {
+                    continue; // another executor already waits for a later task: it may be displaced below
+                }
                 return ex;
             }
             if (current != task && current.compareTo(task) > 0
@@ -532,6 +788,67 @@ public class Scheduler {
             }
         }
         return candidate;
+    }
+
+    /**
+     * {@return {@code true} if a permanent executor is not running a task, so it
+     * can hold a task that is due later. Must be called while holding the lock}
+     */
+    private boolean permanentCanHold() {
+        for (Executor ex : executors) {
+            if (ex != null && !ex.isTemporary() && ex.isAcceptingTasks() && !ex.isInExecution()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@return {@code true} if some executor is waiting for a task that is not
+     * due yet. Must be called while holding the lock}
+     */
+    private boolean isWaitingForLaterTask() {
+        for (Executor ex : executors) {
+            if (ex == null || !ex.isAcceptingTasks() || ex.isInExecution()) {
+                continue;
+            }
+            Task held = ex.getTask();
+            if (held != null && held.getDelaySystemTime() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Dynamic mode: when a permanent executor is idle, takes back the tasks due
+     * later that temporary executors are holding, so the permanent executor
+     * holds them and the temporary ones become idle and can retire. Must be
+     * called while holding the lock.
+     */
+    private void reclaimFutureTasksFromTemporaries() {
+        boolean permanentIdle = false;
+        for (Executor ex : executors) {
+            if (ex != null && !ex.isTemporary() && ex.isAcceptingTasks() && !ex.isInExecution() && ex.getTask() == null) {
+                permanentIdle = true;
+                break;
+            }
+        }
+        if (!permanentIdle) {
+            return;
+        }
+        for (Executor ex : executors) {
+            if (ex == null || !ex.isTemporary() || ex.isInExecution()) {
+                continue;
+            }
+            Task held = ex.getTask();
+            if (held != null && held.getDelaySystemTime() > 0) {
+                Task detached = ex.detachTaskIfIdle();
+                if (detached != null) {
+                    sortTask(detached);
+                }
+            }
+        }
     }
 
     /**
@@ -596,7 +913,8 @@ public class Scheduler {
                 this.executors = new Executor[executors];
                 return;
             }
-            int activeExecutors = getActiveExecutorCount();
+            // temporary executors of a dynamic scheduler are not part of this count
+            int activeExecutors = getPermanentExecutorCount();
             if (executors == activeExecutors) {
                 return;
             }
@@ -617,7 +935,7 @@ public class Scheduler {
             int toRetire = activeExecutors - executors;
             for (int i = this.executors.length - 1; i >= 0 && toRetire > 0; i--) {
                 Executor executorTask = this.executors[i];
-                if (executorTask == null || !executorTask.isAcceptingTasks()) {
+                if (executorTask == null || !executorTask.isAcceptingTasks() || executorTask.isTemporary()) {
                     continue;
                 }
                 // retire before detaching the task, so nothing is offered to it in between;
@@ -2079,8 +2397,8 @@ public class Scheduler {
      * @param task the task to add; {@code null} only trims the log
      */
     public synchronized void addLogTask(Task task) {
-        if (tasksCompleted != null && logSize > 0 && task != null) {
-            tasksCompleted.add(task);
+        if (logSize > 0 && task != null) {
+            tasksCompleted.addLast(task.toJson());
         }
         while (tasksCompleted.size() > logSize) {
             tasksCompleted.removeFirst();
@@ -2388,6 +2706,12 @@ public class Scheduler {
         data.addProperty("name", name);
         data.addProperty("is_vritual_thread", isVirtualThread());
         data.addProperty("is_daemon", isDaemon());
+        data.addProperty("is_dynamic", dynamic);
+        data.addProperty("max_executor", maxExecutor);
+        data.addProperty("dynamic_idle_timeout", dynamicIdleTimeout);
+        data.addProperty("temporary_executors_started", temporaryExecutorsStarted);
+        data.addProperty("temporary_executors_retired", temporaryExecutorsRetired);
+        data.addProperty("peak_executors", Math.max(peakExecutors, getActiveExecutorCount()));
         data.addProperty("is_shut_down_on_complete_all_tasks", isShutdownOnCompleteAllTasks());
         data.addProperty("total_task_execution_time", getTotalTaskExecutionTime());
         data.addProperty("total_tasks_completed", getTotalTasksCompleted());
@@ -2410,6 +2734,7 @@ public class Scheduler {
                 edata.addProperty("is_running", started);
                 edata.addProperty("is_shutdown", isShutdown);
                 edata.addProperty("is_retiring", executor.isRetiring());
+                edata.addProperty("is_temporary", executor.isTemporary());
                 edata.addProperty("is_interrupted", executor.getThread().isInterrupted());
                 edata.addProperty("is_alive", executor.getThread().isAlive());
                 edata.addProperty("is_daemon", executor.getThread().isDaemon());
@@ -2433,8 +2758,8 @@ public class Scheduler {
         data.add("tasks", ts);
         if (logSize > 0) {
             ts = new JsonArray(tasks.size());
-            for (Task t : tasksCompleted) {
-                ts.add(t.toJson());
+            for (JsonObject t : tasksCompleted) {
+                ts.add(t.deepCopy());
             }
             data.add("tasks_completed", ts);
         }
@@ -2531,6 +2856,151 @@ public class Scheduler {
      */
     public boolean isDaemon() {
         return virtualThread || daemon;
+    }
+
+    /**
+     * Turns the dynamic mode on or off. A dynamic scheduler keeps its permanent
+     * executors (the count given to the constructor or
+     * {@link #setExecutors(int)}, 1 by default) and, when a task is due and
+     * every executor is busy, adds temporary executors to run it, up to
+     * {@link #getMaxExecutor()}. A temporary executor retires by itself after
+     * being idle for {@link #getDynamicIdleTimeout()}.
+     * <p>
+     * The scheduler always keeps one executor free (within the limit): when an
+     * executor starts running a task and no other one is free, a temporary
+     * executor is started, so a task that becomes due while the others are
+     * busy starts on time. The last free executor never retires; other idle
+     * temporary executors retire after the idle timeout.
+     * <p>
+     * An executor is busy while it runs task code: a task body or its
+     * callbacks. One that is only doing the bookkeeping of a run (waiting for
+     * the scheduler lock, putting an interval task back in the queue) counts as
+     * free, because it asks for the next task right after. New executors start
+     * one at a time: the next one is started only once the previous thread is
+     * running. A burst of short tasks therefore keeps the pool small (extra
+     * threads would not drain the queue faster), while tasks that block make it
+     * grow one executor per thread start.
+     * <p>
+     * Only one executor waits for tasks that are due later: a permanent one
+     * when it is free, otherwise a single temporary one, which hands them back
+     * to a permanent executor as soon as one is free. The other temporary
+     * executors stay idle and retire, even with many timeouts pending.
+     * <p>
+     * Starting a thread is the expensive part, so executors are added only to
+     * keep that one free executor and for tasks that are already due and
+     * waiting, never for tasks due later, and idle ones are kept for the idle
+     * timeout so bursts reuse them. Adding an executor does not re-sort the
+     * queue: the new executor just takes the next task. The check
+     * itself is cheap: it runs when tasks are dispatched and looks only at the
+     * executors, never at the whole queue.
+     * <p>
+     * Can be changed at any time. Turning it off stops adding executors; the
+     * temporary ones still retire when idle.
+     *
+     * @param dynamic {@code true} to add executors on demand
+     */
+    public void setDynamic(boolean dynamic) {
+        this.dynamic = dynamic;
+        if (dynamic) {
+            dispatchQueuedTasks(); // serve tasks that are already waiting
+            onExecutorBusy(null);  // and keep one executor free
+        }
+    }
+
+    /**
+     * {@return {@code true} if executors are added on demand; see
+     * {@link #setDynamic(boolean)}}
+     */
+    public boolean isDynamic() {
+        return dynamic;
+    }
+
+    /**
+     * Sets the maximum number of executors (permanent plus temporary) in
+     * dynamic mode. The permanent executors are always kept, even if they are
+     * more than this limit. Idle temporary executors above a lowered limit
+     * retire at once; busy ones retire when they become idle.
+     *
+     * @param maxExecutor the limit, at least 1, or -1 for no limit (default)
+     * @throws IllegalArgumentException if {@code maxExecutor} is 0 or less than -1
+     */
+    public synchronized void setMaxExecutor(int maxExecutor) {
+        if (maxExecutor != -1 && maxExecutor < 1) {
+            throw new IllegalArgumentException("maxExecutor must be -1 (no limit) or at least 1, got " + maxExecutor);
+        }
+        this.maxExecutor = maxExecutor;
+        if (maxExecutor < 0) {
+            dispatchQueuedTasks();
+            return;
+        }
+        int excess = getActiveExecutorCount() - Math.max(maxExecutor, getPermanentExecutorCount());
+        for (int i = executors.length - 1; i >= 0 && excess > 0; i--) {
+            Executor ex = executors[i];
+            if (ex != null && ex.isTemporary() && ex.isAcceptingTasks() && ex.getTask() == null && !ex.isInExecution()) {
+                ex.retire();
+                temporaryExecutorsRetired++;
+                excess--;
+            }
+        }
+        dispatchQueuedTasks();
+    }
+
+    /**
+     * {@return the maximum number of executors in dynamic mode, or -1 for no
+     * limit}
+     */
+    public int getMaxExecutor() {
+        return maxExecutor;
+    }
+
+    /**
+     * Sets how long a temporary executor of a dynamic scheduler may stay idle
+     * before it retires. Longer values reuse threads across bursts; shorter
+     * values free them sooner. Takes effect immediately, also for executors
+     * that are already idle.
+     *
+     * @param millis the idle timeout in milliseconds, 0 or more (default 30000)
+     * @throws IllegalArgumentException if {@code millis} is negative
+     */
+    public synchronized void setDynamicIdleTimeout(long millis) {
+        if (millis < 0) {
+            throw new IllegalArgumentException("dynamicIdleTimeout must be 0 or more, got " + millis);
+        }
+        this.dynamicIdleTimeout = millis;
+        for (Executor ex : executors) {
+            if (ex != null && ex.isTemporary()) {
+                ex.wakeUp();
+            }
+        }
+    }
+
+    /**
+     * {@return how many temporary executors the dynamic mode has started}
+     */
+    public synchronized long getTemporaryExecutorsStarted() {
+        return temporaryExecutorsStarted;
+    }
+
+    /**
+     * {@return how many temporary executors the dynamic mode has retired}
+     */
+    public synchronized long getTemporaryExecutorsRetired() {
+        return temporaryExecutorsRetired;
+    }
+
+    /**
+     * {@return the largest number of executors alive at the same time}
+     */
+    public synchronized int getPeakExecutors() {
+        return Math.max(peakExecutors, getActiveExecutorCount());
+    }
+
+    /**
+     * {@return how long, in milliseconds, a temporary executor may stay idle
+     * before it retires}
+     */
+    public long getDynamicIdleTimeout() {
+        return dynamicIdleTimeout;
     }
 
     /**
@@ -2665,7 +3135,7 @@ public class Scheduler {
             if (orphan != null && orphan.isScheduled() && !orphan.isCanceled() && !isQueuedOrWaiting(orphan)) {
                 sortTask(orphan);
             }
-            startExecutorAt(position);
+            startExecutorAt(position, executor.isTemporary());
             dispatchQueuedTasks();
         }
     }

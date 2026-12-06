@@ -45,6 +45,7 @@ scheduler.shutdown();
 - `Runnable`, `Callable` (blocking, returns the result) and `TaskRunnable` (receives its own `Task`)
 - Priorities that weight overdue tasks
 - Single executor (strict order) or several executors in parallel, resizable at runtime
+- Dynamic mode: extra executors created on demand for bursts (optionally capped) and removed when idle
 - Optional virtual threads (Java 21+) and daemon threads
 - Wait for tasks with `get()`, with or without a timeout
 - Cancel, reschedule and change delay/interval at any time, even from inside the task
@@ -279,6 +280,28 @@ scheduler.setExecutors(8);   // grow: new executors start immediately
 scheduler.setExecutors(2);   // shrink gracefully: running tasks finish first
 ```
 
+### Dynamic executors
+
+A dynamic scheduler keeps its permanent executors (1 by default, or the count given to the constructor / `setExecutors`) and adds temporary executors when tasks are due and every executor is busy. Each temporary executor retires by itself after it has been idle for the idle timeout.
+
+```java
+Scheduler scheduler = new Scheduler("Workers");   // 1 permanent executor
+scheduler.setDynamic(true);
+scheduler.setMaxExecutor(8);                      // at most 8 executors in total; -1 (default) = no limit
+scheduler.setDynamicIdleTimeout(10_000);          // temporary executors retire after 10 s idle (default 30 s)
+scheduler.start();
+```
+
+- **One executor is always kept free** (within `maxExecutor`): when an executor starts a task and no other one is free, a temporary executor is started. A task that becomes due while every other executor is busy therefore starts on time instead of waiting. The last free executor never retires.
+- An executor counts as **busy only while it runs task code** (a task body or its `onCatch`/`onFinally` callbacks). One that is only doing the bookkeeping of a run, such as waiting for the scheduler lock or putting an interval task back in the queue, counts as free, because it asks for the next task right after.
+- **New executors start one at a time**: the next one is started only once the previous thread is running. A burst of short tasks therefore keeps the pool small (1,000,000 tiny tasks: at most 8 executors), because extra threads would not drain the queue any faster. Tasks that block make the pool grow, one executor per thread start.
+- Starting a thread is the expensive part (~0.5 ms on a platform thread), so executors are added only to keep that free executor and for tasks that are **already due and waiting**, never for tasks due later (pending timeouts never create threads). Idle executors are kept for the idle timeout, so the next burst reuses them. Adding an executor does not re-sort the queue: the new executor just takes the next task.
+- **Only one executor waits for tasks due later** (for example pending timeouts): a permanent executor when one is not busy, otherwise a single temporary one. The other temporary executors stay idle and retire. When a permanent executor becomes free it takes those tasks back, and they still run on time. If the only permanent executor stays busy (a task that never ends, say), tasks keep running on time on temporary executors and exactly one temporary executor remains as the free one until the permanent one is free again.
+- The growth is recorded: `getTemporaryExecutorsStarted()`, `getTemporaryExecutorsRetired()` and `getPeakExecutors()`, also in `toJson()` (`temporary_executors_started`, `temporary_executors_retired`, `peak_executors`).
+- The decision is cheap: it happens when tasks are dispatched and looks only at the executors, never at the queue. Scheduling 100,000 timeouts costs about the same with dynamic on or off.
+- The permanent executors are always kept, even above `maxExecutor`. Lowering `maxExecutor` retires idle temporary executors at once; `setDynamic(false)` stops adding them, and the existing ones still retire when idle.
+- With no limit, tasks that **block** at the same time each get an executor: 500 interval tasks that all sleep 20 ms at the same instant grow the pool to about 500 threads. Set `maxExecutor` when many tasks can block at once; with the limit reached, due tasks wait for a free executor, late but exactly once.
+
 ### Virtual threads (Java 21+)
 
 ```java
@@ -475,16 +498,54 @@ List<ThreadInfo> deadlocked = Debugger.getDeadLockInfo();  // null when there is
 
 ## Performance
 
-Pending tasks are kept in a tree ordered by due time, so `schedule()` and `cancel()` cost O(log n) however many tasks are waiting. Tasks that are due are picked by urgency (lateness x priority weight) at the moment an executor becomes free; only due tasks are examined. This makes the scheduler suitable for global timeouts, where most tasks are canceled before they run.
+Pending tasks are kept in a tree ordered by due time, so `schedule()` and `cancel()` cost O(log n) however many tasks are waiting. Tasks that are due are picked by urgency (lateness x priority weight) at the moment an executor becomes free. Within one priority the earliest due task is always the most urgent, so due tasks are grouped by priority and only the first task of each group is compared: picking the next task costs O(number of distinct priorities), even with 100,000 tasks due at once. This makes the scheduler suitable for global timeouts, where most tasks are canceled before they run, and for large bursts of work.
 
-Measured with `QueuePerformanceTest` and `TimeoutWorkloadTest` (Java 21, Linux):
+Measured with `QueuePerformanceTest`, `ThroughputTest` and `TimeoutWorkloadTest` (Java 21, Linux):
 
 | Pending tasks | Add | Cancel (random order) |
 | --- | --- | --- |
 | 10,000 | ~2.8 µs | ~1.4 µs |
 | 100,000 | ~2.2 µs | ~1.7 µs |
 
+| Burst of tiny tasks due at once (`execute()`) | Time | Throughput |
+| --- | --- | --- |
+| 10,000 on 1 executor | ~37 ms | ~260,000 tasks/s |
+| 100,000 on 1 executor | ~300 ms | ~330,000 tasks/s |
+| 100,000 on 4 executors | ~390 ms | ~260,000 tasks/s |
+| 200,000 from 4 producer threads on 4 executors | ~750 ms | ~270,000 tasks/s |
+
 With 50,000 timeouts pending, four threads added and canceled about 330,000 timeouts per second while 20 interval tasks kept their rate.
+
+Large bursts, measured with `BigBurstTest 3000000` (two threads sending tiny tasks with `execute()`; every task checked to run exactly once):
+
+| Configuration | 3,000,000 tasks | Throughput | Executors at peak |
+| --- | --- | --- | --- |
+| 1 executor | ~11.6 s | ~260,000 tasks/s | 1 |
+| 2 executors | ~15.2 s | ~200,000 tasks/s | 2 |
+| 4 executors | ~10.9 s | ~275,000 tasks/s | 4 |
+| Dynamic, 1 permanent, no limit | ~15.0 s | ~200,000 tasks/s | 8 |
+| Dynamic, 2 permanent, max 8 | ~12.7 s | ~235,000 tasks/s | 8 |
+
+In every configuration, 20,000 interval tasks every 500 ms ran 5 times each in 2.2 s, none early or overlapping; 40,000 mixed tasks (now, delayed, canceled, fixed delay, fixed rate) sent in five waves by four threads all ran exactly once; and a fan-out of 32,767 tasks, each scheduling two more from inside its body, completed in 50 to 220 ms.
+
+### Dynamic mode under load
+
+Measured with `IntervalBurstTest`, `MixedBurstTest`, `DynamicSinglePermanentTest` and `BigBurstTest` (Java 21, Linux). After every scenario the tests require an empty queue, no executor holding a task and the pool back to its minimum (1 or 2 executors), so a temporary executor left alive or a task left waiting makes them fail.
+
+| Dynamic scenario | Runs per task | Late (p99) | Executors at peak |
+| --- | --- | --- | --- |
+| 2,000 interval tasks every 100 ms, fixed delay | 20 of 20 | 3 ms | 7 |
+| The same, fixed rate | 20 to 21 | 11 ms | 5 to 8 |
+| 500 interval tasks that each block 20 ms, no limit | 20 of 20 | 3 ms | ~240 (fixed delay), 501 (fixed rate: all due at the same instant) |
+| 20,000 interval tasks every 500 ms | 5 | 6 to 21 ms | 6 to 8 |
+| Interval tasks mixed with 40,000 one-shot tasks | 78,000 runs in all | 7 ms | 7 |
+| The only permanent executor stuck in a long task | 40 of 40 | | 6; 2 while it stays stuck; 1 again ~200 ms after it is free |
+
+In every scenario no run overlapped the previous run of the same task, none started before its interval, no task ran more often than its interval allows, nothing ran after cancel, and no one-shot task was lost or repeated. While the permanent executor was stuck, delayed tasks still ran at most 2 ms late, and 300 pending timeouts were neither run nor lost.
+
+With a limit the pool cannot always keep up: in `dynamic 2..8`, 500 interval tasks that block 20 ms need about 100 executors at once, so with 8 they ran about 3 times in 4 s instead of ~40. They run late but stay correct (no overlaps, early runs or losses). That is the effect of `maxExecutor`, not a stall.
+
+The whole suite (69 tests) passed in three consecutive runs.
 
 ## Thread safety and pitfalls
 
@@ -538,10 +599,19 @@ On Windows, use `;` instead of `:` in the classpath. In NetBeans, open *Test Pac
 Tests live in `test/`, in the same packages as the classes they test (`github.alexozk.scheduler`, `github.alexozk.service`). Each `*Test` class is a standalone program with its own `main`: it returns normally when it passes and throws (or exits with a non-zero code) when it fails. `RunAllTests` (in `test/github/alexozk/scheduler`) finds every `*Test` class on the classpath, runs each one in its own JVM with a timeout, and prints its position, what is running, and whether it passed, with the error when it did not:
 
 ```
-[ 9/52] github.alexozk.scheduler.EdgeCasesTest .................... PASS    8.6 s
-[10/52] github.alexozk.scheduler.ErrorHandlingTest ................ FAIL    0.8 s     java.lang.AssertionError: ...
+[18/69] github.alexozk.scheduler.EdgeCasesTest .................... PASS    8.5 s
+[19/69] github.alexozk.scheduler.ErrorHandlingTest ................ FAIL    0.8 s     java.lang.AssertionError: ...
 ...
-Summary: 52 passed, 0 failed, 0 timed out, 52 total in 3 min 40 s
+Summary: 69 passed, 0 failed, 0 timed out, 69 total in 5 min 50 s
 ```
 
-Options: `-v` shows the output of every test, `-t SECONDS` changes the timeout per test (default 180).
+The burst tests (`MixedBurstTest`, `IntervalBurstTest`, `NestedSubmitTest`, `BigBurstTest`) run every scenario in five configurations, defined in `TestConfigs`: 1 executor, 2 executors, 4 executors, dynamic with 1 permanent executor and no limit, and dynamic with 2 permanent executors and at most 8. They check that no task is lost or repeated, that nothing runs early or after cancel, that runs of an interval task never overlap, and that afterwards the queue is empty, no executor holds a task and a dynamic pool is back to its minimum. `BigBurstTest` takes the burst size as an argument (`BigBurstTest 5000000`).
+
+Options: `-v` shows the output of every test, `-t SECONDS` changes the timeout per test (default 180), and `-r N` runs the whole suite N times and prints, for every test, how many rounds passed and its min/average/max time, to find intermittent failures and timing variation:
+
+```
+All 3 rounds in 14 min 2 s (passed/rounds, min / average / max time):
+  github.alexozk.scheduler.CallableTest ...................... 3/3      0.5 /    0.6 /    0.6 s
+  ...
+Every test passed in every round.
+```
