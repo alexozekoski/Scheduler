@@ -44,8 +44,8 @@ public class IntervalBurstTest {
 
         final AtomicInteger runs = new AtomicInteger();
         final AtomicInteger running = new AtomicInteger();
-        volatile long firstRun;
         volatile long anchor;
+        volatile long lastRun;
     }
 
     static void burst(String config, int n, long interval, long work, boolean fixedRate, long durationMs) throws Exception {
@@ -64,10 +64,14 @@ public class IntervalBurstTest {
                 if (tr.running.incrementAndGet() > 1) {
                     overlaps.incrementAndGet();
                 }
-                if (tr.runs.incrementAndGet() == 1) {
-                    tr.firstRun = now;
-                    tr.anchor = self.getStart(); // fixed rate keeps the grid of the scheduling time
+                tr.lastRun = now;
+                int run = tr.runs.incrementAndGet();
+                if (run == 1) {
+                    tr.anchor = self.getStart(); // scheduling time: where the fixed rate grid starts
                 } else {
+                    if (run == 2 && !fixedRate) {
+                        tr.anchor = self.getStart(); // fixed delay: the scheduler's start of the first run
+                    }
                     // getStart() is the start of the previous run: the next one is due an interval later
                     long since = now - self.getStart();
                     if (since < interval) {
@@ -90,7 +94,6 @@ public class IntervalBurstTest {
         for (Task t : tasks) {
             t.cancel();
         }
-        long canceledAt = TimeSource.now();
         Thread.sleep(300); // a run that had already started may finish
         int[] snapshot = new int[n];
         long total = 0;
@@ -100,10 +103,10 @@ public class IntervalBurstTest {
             snapshot[i] = tracks[i].runs.get();
             total += snapshot[i];
             min = Math.min(min, snapshot[i]);
-            // run k (from 0) starts at least k intervals after the first run (fixed delay) or
-            // after the scheduling time (fixed rate, whose grid starts there)
-            long from = fixedRate ? tracks[i].anchor : tracks[i].firstRun;
-            if (snapshot[i] > 0 && snapshot[i] > 1 + (canceledAt - from) / interval) {
+            // run k (from 1) starts at least k - 1 intervals after the anchor: the scheduler's
+            // start of the first run (fixed delay) or the scheduling time (fixed rate, whose grid
+            // starts there). The last run's body time is never earlier than its start
+            if (snapshot[i] > 1 && snapshot[i] > 1 + (tracks[i].lastRun - tracks[i].anchor) / interval) {
                 tooMany++;
             }
         }

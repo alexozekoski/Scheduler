@@ -23,12 +23,20 @@ import java.util.TreeSet;
  * run is the ready task with the highest urgency computed at that moment
  * ({@code lateness x (1 + ln(1 + priority))}, see {@link Task#compareKeys}):
  * urgency changes with time, so it cannot be a key of a single tree. But among
- * tasks with the same priority the weight is the same, so the earliest due is
- * always the most urgent and that order never changes. Ready tasks are
- * therefore grouped by priority, each group a tree ordered by due time, and
- * picking the next task only compares the first task of each group: O(number of
- * distinct priorities), not O(ready tasks). A burst of 100,000 tasks due at
- * once costs O(log n) per task.
+ * tasks with the same weight the earliest due is always the most urgent, and
+ * that order never changes. Ready tasks are therefore grouped by weight, each
+ * group a tree ordered by {@code (due time, priority descending, id)}, and
+ * picking the next task only compares the first task of each group.
+ * <p>
+ * The groups are bands of 1% of the weight ({@link #bandOf(int)}), not exact
+ * priority values: the weight grows with the logarithm of the priority, so the
+ * whole {@code int} range fits in 313 bands and picking the next task costs at
+ * most that many comparisons, however many distinct priorities are
+ * waiting (one group per priority value made it quadratic when priorities came
+ * from ids, timestamps or scores). Priorities whose weights differ by 1% or
+ * more always fall in different bands, so priorities 0 to 28 keep their exact
+ * order; inside a band, tasks run by due time, then by priority. A burst
+ * of 100,000 tasks due at once costs O(log n) per task.
  * <p>
  * Each entry keeps a snapshot of the task's due time taken when it was added,
  * so the tree stays consistent while the task changes. Every change of a
@@ -62,6 +70,12 @@ final class TaskQueue implements Iterable<Task> {
         final int priority;
 
         /**
+         * Weight band of the priority ({@link TaskQueue#bandOf(int)}): the ready
+         * group of the entry.
+         */
+        final int band;
+
+        /**
          * Task id, the final tie-breaker.
          */
         final long id;
@@ -80,6 +94,7 @@ final class TaskQueue implements Iterable<Task> {
             this.task = task;
             this.due = task.dueTime();
             this.priority = task.getPriority();
+            this.band = bandOf(priority);
             this.id = task.getId();
         }
     }
@@ -112,11 +127,57 @@ final class TaskQueue implements Iterable<Task> {
         if (a.due != b.due) {
             return Long.compare(a.due, b.due);
         }
+        if (a.priority != b.priority) {
+            return Integer.compare(b.priority, a.priority);
+        }
         return Long.compare(a.id, b.id);
     };
 
     /**
-     * Tasks that are due, waiting for an executor, grouped by priority.
+     * Width of a weight band: weights in the same band differ by less than 1%.
+     */
+    private static final double BAND_STEP = Math.log(1.01);
+
+    /**
+     * Bands of the priorities 0 to 1023, computed once (the common case).
+     */
+    private static final int[] BAND_CACHE = new int[1024];
+
+    static {
+        for (int p = 0; p < BAND_CACHE.length; p++) {
+            BAND_CACHE[p] = computeBand(p);
+        }
+    }
+
+    /**
+     * {@return the weight band of a priority: {@code floor(ln(weight) / ln(1.01))},
+     * where {@code weight = 1 + ln(1 + max(0, priority))}. Band 0 holds every
+     * priority up to 0; {@code Integer.MAX_VALUE} is in band 312}
+     *
+     * @param priority the priority
+     */
+    static int bandOf(int priority) {
+        if (priority <= 0) {
+            return 0;
+        }
+        if (priority < BAND_CACHE.length) {
+            return BAND_CACHE[priority];
+        }
+        return computeBand(priority);
+    }
+
+    /**
+     * Computes the weight band of a priority without the cache.
+     *
+     * @param priority the priority
+     * @return the band
+     */
+    private static int computeBand(int priority) {
+        return (int) Math.floor(Math.log(Task.priorityWeight(priority)) / BAND_STEP);
+    }
+
+    /**
+     * Tasks that are due, waiting for an executor, grouped by weight band.
      */
     private final TreeMap<Integer, TreeSet<Entry>> ready = new TreeMap<>();
 
@@ -156,10 +217,10 @@ final class TaskQueue implements Iterable<Task> {
             return false;
         }
         if (entry.ready) {
-            TreeSet<Entry> group = ready.get(entry.priority);
+            TreeSet<Entry> group = ready.get(entry.band);
             group.remove(entry);
             if (group.isEmpty()) {
-                ready.remove(entry.priority);
+                ready.remove(entry.band);
             }
         } else {
             future.remove(entry);
@@ -201,7 +262,7 @@ final class TaskQueue implements Iterable<Task> {
         while (!future.isEmpty() && future.first().due <= now) {
             Entry entry = future.pollFirst();
             entry.ready = true;
-            ready.computeIfAbsent(entry.priority, p -> new TreeSet<>(READY_ORDER)).add(entry);
+            ready.computeIfAbsent(entry.band, b -> new TreeSet<>(READY_ORDER)).add(entry);
         }
     }
 
@@ -216,7 +277,7 @@ final class TaskQueue implements Iterable<Task> {
     Task peek(long now) {
         promote(now);
         if (!ready.isEmpty()) {
-            // the first task of each priority group is that group's most urgent one
+            // the first task of each weight band is that band's most urgent one (within 1%)
             Task best = null;
             Task.SortKey bestKey = null;
             for (TreeSet<Entry> group : ready.values()) {

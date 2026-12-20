@@ -34,6 +34,7 @@ scheduler.shutdown();
 - [Debugging and monitoring](#debugging-and-monitoring)
 - [Performance](#performance)
 - [Thread safety and pitfalls](#thread-safety-and-pitfalls)
+- [Known limitations](#known-limitations)
 - [API overview](#api-overview)
 - [Building, Javadoc and tests](#building-javadoc-and-tests)
 
@@ -51,7 +52,7 @@ scheduler.shutdown();
 - Cancel, reschedule and change delay/interval at any time, even from inside the task
 - `onCatch` / `onFinally` callbacks per task, `onError` hook per scheduler
 - Task listeners (added, started, completed, canceled)
-- Graceful shutdown, shutdown callback and automatic shutdown when idle
+- Graceful shutdown, any number of shutdown hooks and automatic shutdown when idle
 - `Service` base class for recurring background jobs
 - JSON snapshots of the scheduler, tasks and threads (Gson), plus a thread/deadlock `Debugger`
 
@@ -229,12 +230,18 @@ scheduler.schedule(() -> work(), 1000)
 ### Cancel and reschedule
 
 ```java
-task.cancel();       // false if not scheduled, already done, or a one-shot task that is running
+task.cancel();       // same as cancel(false): false if not scheduled, already done, or a one-shot task that is running
+task.cancel(true);   // also interrupts the run in progress (a running one-shot task can then be canceled)
 task.schedule();     // a canceled or completed task can be scheduled again
-scheduler.cancelTask(task); // same as task.cancel()
+scheduler.cancelTask(task);       // same as task.cancel()
+scheduler.cancelTask(task, true); // same as task.cancel(true)
 ```
 
-Interval tasks can be canceled at any moment, including from inside their own body: the current run finishes and there are no more runs.
+Interval tasks can be canceled at any moment, including from inside their own body: with `cancel()` the current run finishes and there are no more runs; with `cancel(true)` the current run is also interrupted.
+
+`cancel(true)` on a running one-shot task marks it as canceled, interrupts the thread running it and returns `true`. The body stops when it notices the interrupt (a `sleep`, `wait`, blocking I/O or a check of `Thread.isInterrupted()`); a body that ignores interrupts runs to its end. The task ends canceled, not completed: `get()` returns at once, a blocking `Callable` call throws `CancellationException`, `onTaskCanceled` is called, and the `onCatch`/`onFinally` callbacks of that run still run. A task that is only waiting is removed as with `cancel()`, and nothing is interrupted.
+
+The interrupt reaches only the run of that task: before each task, the executor clears the interrupt status left by the previous one, so a task that restores the status (`catch (InterruptedException e) { Thread.currentThread().interrupt(); }`) or was interrupted by `cancel(true)` never makes the next task start interrupted.
 
 ### Change timing on the fly
 
@@ -322,7 +329,7 @@ scheduler.start();
 scheduler.isDaemon(); // true (always true with virtual threads)
 ```
 
-> When only daemon threads remain, the JVM exits even if tasks are queued or running: `shutdown()`, the `onShutdown` callback and the tasks' `finally` blocks are **not** called. Use daemon executors only for work that can be abandoned.
+> When only daemon threads remain, the JVM exits even if tasks are queued or running: `shutdown()`, the `onShutdown` hooks and the tasks' `finally` blocks are **not** called. Use daemon executors only for work that can be abandoned.
 
 By default executors are non-daemon, regardless of which thread calls `start()`.
 
@@ -335,12 +342,32 @@ Scheduler owner = Scheduler.getSchedulerByCurrentThread();
 Scheduler.ALL_ALIVE_SCHEDULERS;   // every started, not yet shut down scheduler
 ```
 
+### Recently finished schedulers
+
+A static circular list keeps the schedulers whose shutdown completed most recently. It is off by default (size 0):
+
+```java
+Scheduler.setRecentlyFinishedSize(20);                            // keep the last 20 finished schedulers
+List<Scheduler> finished = Scheduler.getRecentlyFinishedSchedulers(); // copy, oldest first
+for (Scheduler s : finished) {
+    System.out.println(s.getName() + ": " + s.getTotalTasksScheduled() + " scheduled, "
+            + s.getTotalTasksCanceled() + " canceled, " + s.getTotalTasksCompleted() + " runs");
+}
+Scheduler.clearRecentlyFinishedSchedulers();                      // empty it, keep the size
+```
+
+- A scheduler enters the list once, when its `shutdown()` completes: after its executors stopped and its queued tasks were canceled, right before its shutdown hooks run.
+- When the list is full, the oldest scheduler is dropped. Lowering the size drops the oldest at once; `setRecentlyFinishedSize(0)` empties it and turns it off. A negative size throws `IllegalArgumentException`.
+- The list is synchronized: schedulers can finish, and the list can be read or resized, from any number of threads. `getRecentlyFinishedSchedulers()` returns a copy, safe to iterate and change.
+- The schedulers are kept as objects, so their counters, `toJson()` and completed-task log still work. They hold no running thread, and one dropped from the list can be garbage collected.
+
 ## Lifecycle
 
 ```java
 scheduler.start();                       // start executors (throws if already started or shut down)
 
-scheduler.onShutdown(() -> System.out.println("stopped"));
+scheduler.onShutdown(() -> System.out.println("stopped"));   // add as many hooks as needed
+scheduler.onShutdown(database::close);
 scheduler.shutdown();                    // see below
 scheduler.join();                        // wait for the executor threads to end
 ```
@@ -351,9 +378,16 @@ scheduler.join();                        // wait for the executor threads to end
 2. lets running tasks finish;
 3. cancels tasks that are still queued or waiting (their `get()` returns, listeners get `onTaskCanceled`);
 4. waits for the executor threads, unless called from inside a task of this scheduler, where it does not wait (so it is safe to call from task code);
-5. runs the `onShutdown` callback once.
+5. runs every `onShutdown` hook once, in the order they were added.
 
 Calling `shutdown()` again has no effect.
+
+Shutdown hooks:
+
+- `onShutdown(Runnable)` adds a hook; any number can be added. They run on the thread that called `shutdown()`, outside the scheduler lock, each exactly once. The same `Runnable` added twice runs twice.
+- A hook that throws (even an `Error`) is printed and the next hooks still run.
+- A hook added after the shutdown has completed, or from inside another hook, runs at once on the calling thread, so a hook is never lost, even when it races with `shutdown()`.
+- `removeShutdownHook(Runnable)` removes one occurrence before the shutdown and returns whether it was found; `getShutdownHooksCount()` tells how many are waiting (also in `toJson()` as `shutdown_hooks`). `onShutdown(null)` throws `NullPointerException`.
 
 ### Shut down automatically when idle
 
@@ -477,6 +511,8 @@ scheduler.printTask();                 // prints every task as JSON
 ### Counters
 
 ```java
+scheduler.getTotalTasksScheduled();      // every schedule()/execute() accepted; an interval task counts once
+scheduler.getTotalTasksCanceled();       // every successful cancel(), plus the tasks canceled by shutdown()
 scheduler.getTotalTasksCompleted();      // every run counts, including each run of interval tasks
 scheduler.getTotalTaskExecutionTime();   // total ms spent running tasks
 scheduler.getTasksSize();                // queued + held by executors
@@ -485,6 +521,12 @@ scheduler.getNotIntervalTasksSize();
 scheduler.hasTasks();
 scheduler.getCopyTasks();                // snapshot list of all tasks
 ```
+
+The scheduled and canceled counters show how the scheduler is used, for example how many timeouts were set and how many were canceled before firing:
+
+- A task counts as scheduled each time the scheduler accepts it: `execute`, `schedule`, `scheduleAtFixedRate`, `Task.schedule()`, and again when a canceled or completed task is scheduled again. An interval task going back to the queue after a run is not a new schedule. A call rejected after the shutdown does not count.
+- Only a cancel that returns `true` counts; canceling twice, canceling a completed task, or `cancel()` of a running one-shot task (which returns `false`) does not. `shutdown()` adds the tasks it cancels, including an interval task that was running and will not run again.
+- All three totals are also in `toJson()`: `total_tasks_scheduled`, `total_tasks_canceled`, `total_tasks_completed`.
 
 ### Debugger
 
@@ -498,7 +540,7 @@ List<ThreadInfo> deadlocked = Debugger.getDeadLockInfo();  // null when there is
 
 ## Performance
 
-Pending tasks are kept in a tree ordered by due time, so `schedule()` and `cancel()` cost O(log n) however many tasks are waiting. Tasks that are due are picked by urgency (lateness x priority weight) at the moment an executor becomes free. Within one priority the earliest due task is always the most urgent, so due tasks are grouped by priority and only the first task of each group is compared: picking the next task costs O(number of distinct priorities), even with 100,000 tasks due at once. This makes the scheduler suitable for global timeouts, where most tasks are canceled before they run, and for large bursts of work.
+Pending tasks are kept in a tree ordered by due time, so `schedule()` and `cancel()` cost O(log n) however many tasks are waiting. Tasks that are due are picked by urgency (lateness x priority weight) at the moment an executor becomes free. Within one weight the earliest due task is always the most urgent, so due tasks are grouped in bands of 1% of the priority weight and only the first task of each band is compared. The whole `int` range of priorities fits in 313 bands, so picking the next task costs at most that many comparisons, however many distinct priorities are waiting, even with 100,000 tasks due at once. Priorities 0 to 28 each have their own band and keep their exact order; above that, priorities whose weights differ by less than 1% share a band and run by due time, then by priority (40,000 due tasks with 40,000 distinct priorities: 62 ms, against 69 s with one group per priority value). This makes the scheduler suitable for global timeouts, where most tasks are canceled before they run, and for large bursts of work.
 
 Measured with `QueuePerformanceTest`, `ThroughputTest` and `TimeoutWorkloadTest` (Java 21, Linux):
 
@@ -545,7 +587,7 @@ In every scenario no run overlapped the previous run of the same task, none star
 
 With a limit the pool cannot always keep up: in `dynamic 2..8`, 500 interval tasks that block 20 ms need about 100 executors at once, so with 8 they ran about 3 times in 4 s instead of ~40. They run late but stay correct (no overlaps, early runs or losses). That is the effect of `maxExecutor`, not a stall.
 
-The whole suite (69 tests) passed in three consecutive runs.
+The whole suite (83 tests) passes.
 
 ## Thread safety and pitfalls
 
@@ -557,16 +599,25 @@ The whole suite (69 tests) passed in three consecutive runs.
   Task t1 = scheduler.schedule(() -> { compute(); }, 1000);
   Task t2 = scheduler.schedule((Runnable) () -> compute(), 1000);
   ```
-- A one-shot task that is already running cannot be canceled; an interval task can.
+- A one-shot task that is already running cannot be canceled with `cancel()`; use `cancel(true)` to interrupt it. An interval task can always be canceled.
 - `get(timeout)` returns silently on timeout; check `isCompleted()`.
 - Daemon executors can be killed mid-task when the JVM exits.
+
+## Known limitations
+
+These are known and documented, not bugs to fix. Each one has a test that measures it and only reports the numbers (it does not fail).
+
+- **"Never" timeouts of `Long.MAX_VALUE`** (`ExtremeValuesTest`). The due time is the start plus the delay, which overflows for delays near `Long.MAX_VALUE` (also `schedule(x, Long.MAX_VALUE, TimeUnit.DAYS)`, which converts to `Long.MAX_VALUE`) and lands in the past. Such a task never runs, but each one keeps an executor waiting for it; with more of them than executors, other tasks stop running. An interval of `Long.MAX_VALUE` does the same after its first run. Use a finite delay (100 years works normally) or do not schedule a task that should never run.
+- **Virtual threads on Java 21 to 23 with more than about 256 executors** (`VirtualThreadPinningTest`). Executors wait with `synchronized`/`wait()`, which pins the carrier (platform) thread under a virtual thread, and the JVM adds at most `jdk.virtualThreadScheduler.maxPoolSize` carriers (256 by default). With more idle virtual executors than that, the other virtual threads cannot run: 300 virtual executors did not finish 1,000 short tasks in 15 s. Use platform threads for large pools, keep `maxExecutor` of a dynamic virtual scheduler below that, raise the property, or run on Java 24 or later, where waiting no longer pins.
+- **`toJson()` with a large queue** (`MonitoringStallTest`). It sorts every pending task while holding the scheduler lock: with 100,000 pending tasks it takes 300 to 400 ms, and scheduling and canceling on other threads wait that long. The counting methods take under 15 ms. For periodic monitoring use `getTasksSize()` and the counters, and call `toJson()` only when debugging.
+- **Many executors** (`ManyExecutorsPerformanceTest`). Dispatching looks at every executor, so the cost of each task grows with the pool: with 1,000 executors busy (a dynamic pool full of blocking tasks) each short task costs about 10 times more (about 50 µs instead of 5 µs). Keep `maxExecutor` at what the work needs.
 
 ## API overview
 
 | Class | Role |
 | --- | --- |
 | `Scheduler` | Queue and executor threads; creates and runs tasks |
-| `Task` | A scheduled unit of work: timing, priority, state, `get()`, `cancel()`, callbacks |
+| `Task` | A scheduled unit of work: timing, priority, state, `get()`, `cancel()`, `cancel(boolean)`, callbacks |
 | `TaskRunnable` | Task body that receives its own `Task` |
 | `TaskException` | Error handler for `Task.onCatch` |
 | `TaskListener` / `TaskListenerAdapter` | Task lifecycle events |
@@ -599,10 +650,10 @@ On Windows, use `;` instead of `:` in the classpath. In NetBeans, open *Test Pac
 Tests live in `test/`, in the same packages as the classes they test (`github.alexozk.scheduler`, `github.alexozk.service`). Each `*Test` class is a standalone program with its own `main`: it returns normally when it passes and throws (or exits with a non-zero code) when it fails. `RunAllTests` (in `test/github/alexozk/scheduler`) finds every `*Test` class on the classpath, runs each one in its own JVM with a timeout, and prints its position, what is running, and whether it passed, with the error when it did not:
 
 ```
-[18/69] github.alexozk.scheduler.EdgeCasesTest .................... PASS    8.5 s
-[19/69] github.alexozk.scheduler.ErrorHandlingTest ................ FAIL    0.8 s     java.lang.AssertionError: ...
+[18/83] github.alexozk.scheduler.EdgeCasesTest .................... PASS    8.5 s
+[19/83] github.alexozk.scheduler.ErrorHandlingTest ................ FAIL    0.8 s     java.lang.AssertionError: ...
 ...
-Summary: 69 passed, 0 failed, 0 timed out, 69 total in 5 min 50 s
+Summary: 83 passed, 0 failed, 0 timed out, 83 total in 5 min 50 s
 ```
 
 The burst tests (`MixedBurstTest`, `IntervalBurstTest`, `NestedSubmitTest`, `BigBurstTest`) run every scenario in five configurations, defined in `TestConfigs`: 1 executor, 2 executors, 4 executors, dynamic with 1 permanent executor and no limit, and dynamic with 2 permanent executors and at most 8. They check that no task is lost or repeated, that nothing runs early or after cancel, that runs of an interval task never overlap, and that afterwards the queue is empty, no executor holds a task and a dynamic pool is back to its minimum. `BigBurstTest` takes the burst size as an argument (`BigBurstTest 5000000`).

@@ -12,6 +12,7 @@ import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -76,7 +77,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <h2>Thread safety</h2>
  * All public methods are thread-safe and can be called from any thread,
- * including from inside tasks. Listener and shutdown callbacks never run while
+ * including from inside tasks. Listeners and shutdown hooks never run while
  * the scheduler lock is held.
  *
  * @author alexo
@@ -101,6 +102,19 @@ public class Scheduler {
      * the list while iterating it.
      */
     public static final List<Scheduler> ALL_ALIVE_SCHEDULERS = Collections.synchronizedList(new ArrayList());
+
+    /**
+     * Circular list of the schedulers whose shutdown completed most recently,
+     * oldest first, at most {@link #recentlyFinishedSize} of them. Every access
+     * synchronizes on the list itself.
+     */
+    private static final ArrayDeque<Scheduler> RECENTLY_FINISHED = new ArrayDeque<>();
+
+    /**
+     * How many finished schedulers {@link #RECENTLY_FINISHED} keeps; 0 (the
+     * default) keeps none. Guarded by {@link #RECENTLY_FINISHED}.
+     */
+    private static int recentlyFinishedSize = 0;
 
     /**
      * Source of the incremental scheduler ids.
@@ -132,6 +146,19 @@ public class Scheduler {
      * Total number of executions.
      */
     private volatile long totalTasksCompleted = 0;
+
+    /**
+     * Total number of times a task was scheduled (each {@link Task#schedule()}
+     * accepted by the scheduler, including {@code execute} and {@code schedule}).
+     * Interval tasks going back to the queue after a run are not counted.
+     */
+    private volatile long totalTasksScheduled = 0;
+
+    /**
+     * Total number of times a task was canceled, by {@link Task#cancel()},
+     * {@link #cancelTask(Task)} or {@link #shutdown()}.
+     */
+    private volatile long totalTasksCanceled = 0;
 
     /**
      * Shut down automatically when no tasks are left.
@@ -224,7 +251,8 @@ public class Scheduler {
     private volatile boolean closing = false;
 
     /**
-     * {@code true} after the shutdown finished and the callback ran.
+     * {@code true} once the shutdown has finished and its hooks were taken to
+     * run; hooks added afterwards run at once.
      */
     private boolean shutdownCompleted = false;
 
@@ -234,9 +262,10 @@ public class Scheduler {
     private final List<TaskListener> listeners = new ArrayList<>();
 
     /**
-     * Callback set by {@link #onShutdown(Runnable)}.
+     * Hooks added by {@link #onShutdown(Runnable)}, in the order they were added.
+     * Guarded by the scheduler lock.
      */
-    private volatile Runnable onShutdown = null;
+    private final List<Runnable> shutdownHooks = new ArrayList<>();
 
     /**
      * {@return the scheduler whose executor is the current thread, or {@code null}
@@ -244,6 +273,88 @@ public class Scheduler {
      */
     public static Scheduler getSchedulerByCurrentThread() {
         return getSchedulerByThread(Thread.currentThread());
+    }
+
+    /**
+     * Sets how many finished schedulers are kept in the circular list returned
+     * by {@link #getRecentlyFinishedSchedulers()}. The default is 0: no
+     * scheduler is kept. When the list is full, the oldest one is dropped to
+     * make room for the next one that finishes. Lowering the size drops the
+     * oldest schedulers at once; 0 empties the list.
+     * <p>
+     * The schedulers are kept as objects, so their getters and
+     * {@link #toJson()} still work after the shutdown (counters, name, id,
+     * completed-task log). They hold no running thread; one dropped from the
+     * list can be garbage collected.
+     *
+     * @param size how many finished schedulers to keep, 0 or more
+     * @throws IllegalArgumentException if {@code size} is negative
+     */
+    public static void setRecentlyFinishedSize(int size) {
+        if (size < 0) {
+            throw new IllegalArgumentException("size must be 0 or more: " + size);
+        }
+        synchronized (RECENTLY_FINISHED) {
+            recentlyFinishedSize = size;
+            while (RECENTLY_FINISHED.size() > size) {
+                RECENTLY_FINISHED.pollFirst();
+            }
+        }
+    }
+
+    /**
+     * {@return how many finished schedulers the circular list keeps; 0 means
+     * none (the default)}
+     */
+    public static int getRecentlyFinishedSize() {
+        synchronized (RECENTLY_FINISHED) {
+            return recentlyFinishedSize;
+        }
+    }
+
+    /**
+     * {@return a copy of the circular list of recently finished schedulers,
+     * oldest first and most recent last}
+     * <p>
+     * A scheduler enters the list once, when its {@link #shutdown()} completes
+     * (after its executors stopped and its queued tasks were canceled, right
+     * before its shutdown hooks run). Only the last
+     * {@link #setRecentlyFinishedSize(int)} schedulers are kept; the default size
+     * is 0, so the list stays empty until a size is set. The copy can be
+     * iterated and changed freely: it does not affect the list.
+     */
+    public static List<Scheduler> getRecentlyFinishedSchedulers() {
+        synchronized (RECENTLY_FINISHED) {
+            return new ArrayList<>(RECENTLY_FINISHED);
+        }
+    }
+
+    /**
+     * Empties the circular list of recently finished schedulers. The size is
+     * kept.
+     */
+    public static void clearRecentlyFinishedSchedulers() {
+        synchronized (RECENTLY_FINISHED) {
+            RECENTLY_FINISHED.clear();
+        }
+    }
+
+    /**
+     * Adds a scheduler whose shutdown completed to the circular list, dropping
+     * the oldest one when the list is full. Does nothing when the size is 0.
+     *
+     * @param scheduler the finished scheduler
+     */
+    private static void addRecentlyFinished(Scheduler scheduler) {
+        synchronized (RECENTLY_FINISHED) {
+            if (recentlyFinishedSize <= 0) {
+                return;
+            }
+            while (RECENTLY_FINISHED.size() >= recentlyFinishedSize) {
+                RECENTLY_FINISHED.pollFirst();
+            }
+            RECENTLY_FINISHED.addLast(scheduler);
+        }
     }
 
     /**
@@ -1160,6 +1271,11 @@ public class Scheduler {
         }, delay, 0, timeUnit, priority);
 
         task.get();
+        // canceled (by a shutdown, or by cancel(true) while it was running): whatever the
+        // callable did after that, the caller gets CancellationException
+        if (task.isCanceled()) {
+            throw new java.util.concurrent.CancellationException("Task " + task + " was canceled");
+        }
         // the callable's exception is rethrown here, after the task ran
         if (exceptions[0] != null) {
             throw exceptions[0];
@@ -1402,6 +1518,9 @@ public class Scheduler {
             if (isShutdown || closing) {
                 throw new RuntimeException("Scheduler " + getName() + " has been shut down and cannot accept new tasks");
             }
+            // counted even if it was canceled (or rescheduled) before getting here: that
+            // schedule() call did happen, and its cancel is counted too
+            totalTasksScheduled++;
             if (!current) {
                 return;
             }
@@ -2209,13 +2328,26 @@ public class Scheduler {
     }
 
     /**
-     * Cancels a task. Same as {@link Task#cancel()}.
+     * Cancels a task without interrupting a run in progress. Same as
+     * {@link Task#cancel()}.
      *
      * @param task the task to cancel, may be {@code null}
      * @return {@code true} if the task was canceled
      */
     public boolean cancelTask(Task task) {
-        return task != null && task.cancel();
+        return cancelTask(task, false);
+    }
+
+    /**
+     * Cancels a task and, with {@code interrupt == true}, interrupts the thread
+     * running it. Same as {@link Task#cancel(boolean)}.
+     *
+     * @param task the task to cancel, may be {@code null}
+     * @param interrupt {@code true} to interrupt the run in progress, if any
+     * @return {@code true} if the task was canceled
+     */
+    public boolean cancelTask(Task task, boolean interrupt) {
+        return task != null && task.cancel(interrupt);
     }
 
     /**
@@ -2229,6 +2361,7 @@ public class Scheduler {
      */
     protected void removeCanceledTask(Task task, long generation) {
         synchronized (this) {
+            totalTasksCanceled++;
             // if the task was already rescheduled (new generation), the copy in the
             // queue/executor belongs to the new schedule and must NOT be removed
             if (task.getGeneration() == generation) {
@@ -2238,6 +2371,15 @@ public class Scheduler {
         }
         onTaskCanceled(task);
         tryShutdownWhenAllTasksCompleted();
+    }
+
+    /**
+     * Counts an interval task that was running when the scheduler shut down: it
+     * is marked as canceled because it will not go back to the queue. Called by
+     * the task outside its own lock.
+     */
+    synchronized void countCanceledByShutdown() {
+        totalTasksCanceled++;
     }
 
     /**
@@ -2471,50 +2613,88 @@ public class Scheduler {
     }
 
     /**
-     * Sets a callback to run once when the shutdown completes, after the executors
-     * have stopped. Only one callback is kept; a new call replaces the previous
-     * one. If the shutdown has already completed, the callback runs immediately on
-     * the calling thread. It runs outside the scheduler lock; exceptions are
-     * printed and ignored.
+     * Adds a hook to run once when the shutdown completes, after the executors
+     * have stopped (when {@link #shutdown()} is called from inside a task it does
+     * not wait for them, so the hooks run right away). Any number of hooks can be
+     * added; they run in the order they were added, each exactly once, on the
+     * thread that called {@link #shutdown()}. The same {@code Runnable} added
+     * twice runs twice.
+     * <p>
+     * If the shutdown has already completed, the hook runs immediately on the
+     * calling thread, so a hook is never lost, even when it is added while the
+     * scheduler is shutting down or from inside another hook. Hooks run outside
+     * the scheduler lock; an exception thrown by one is printed and the next
+     * hooks still run.
      *
-     * @param runnable the callback
+     * @param hook the hook to run
+     * @throws NullPointerException if {@code hook} is {@code null}
+     * @see #removeShutdownHook(Runnable)
      */
-    public void onShutdown(Runnable runnable) {
+    public void onShutdown(Runnable hook) {
+        Objects.requireNonNull(hook, "hook");
         boolean runNow;
         synchronized (this) {
             runNow = shutdownCompleted;
-            this.onShutdown = runNow ? null : runnable;
+            if (!runNow) {
+                shutdownHooks.add(hook);
+            }
         }
         if (runNow) {
-            runShutdownCallback(runnable);
+            runShutdownHook(hook);
         }
     }
 
     /**
-     * Marks the shutdown as completed and runs the {@link #onShutdown(Runnable)}
-     * callback once.
+     * Removes a hook added by {@link #onShutdown(Runnable)}, so it does not run.
+     * If it was added more than once, one occurrence is removed. Has no effect
+     * once the shutdown has completed (the hooks have already run).
+     *
+     * @param hook the hook to remove
+     * @return {@code true} if the hook was found and removed
+     */
+    public synchronized boolean removeShutdownHook(Runnable hook) {
+        return shutdownHooks.remove(hook);
+    }
+
+    /**
+     * {@return the number of shutdown hooks waiting to run}
+     */
+    public synchronized int getShutdownHooksCount() {
+        return shutdownHooks.size();
+    }
+
+    /**
+     * Marks the shutdown as completed, adds this scheduler to the
+     * {@link #getRecentlyFinishedSchedulers() recently finished} list and runs
+     * every {@link #onShutdown(Runnable) shutdown hook} once, in the order they
+     * were added, outside the lock.
      */
     private void executeOnShutdown() {
-        Runnable runnable;
+        List<Runnable> hooks;
         synchronized (this) {
+            if (shutdownCompleted) {
+                return;
+            }
             shutdownCompleted = true;
-            runnable = this.onShutdown;
-            this.onShutdown = null;
+            hooks = new ArrayList<>(shutdownHooks);
+            shutdownHooks.clear();
         }
-        runShutdownCallback(runnable);
+        addRecentlyFinished(this); // outside the scheduler lock
+        for (Runnable hook : hooks) {
+            runShutdownHook(hook);
+        }
     }
 
     /**
-     * Runs a shutdown callback, printing any exception.
+     * Runs a shutdown hook, printing anything it throws, so the next hooks
+     * still run.
      *
-     * @param runnable the callback, may be {@code null}
+     * @param hook the hook
      */
-    private static void runShutdownCallback(Runnable runnable) {
+    private static void runShutdownHook(Runnable hook) {
         try {
-            if (runnable != null) {
-                runnable.run();
-            }
-        } catch (Exception ex) {
+            hook.run();
+        } catch (Throwable ex) {
             ex.printStackTrace();
         }
     }
@@ -2523,8 +2703,10 @@ public class Scheduler {
      * Stops the scheduler. New tasks are rejected, tasks that are running finish
      * normally, and tasks still queued or waiting are canceled (their
      * {@link Task#get()} returns and listeners receive
-     * {@link TaskListener#onTaskCanceled(Task)}). Then the
-     * {@link #onShutdown(Runnable)} callback runs. Calling it again has no effect.
+     * {@link TaskListener#onTaskCanceled(Task)}). Then the scheduler enters the
+     * {@link #getRecentlyFinishedSchedulers() recently finished} list (when its
+     * size is above 0) and every {@link #onShutdown(Runnable) shutdown hook} runs
+     * once, in the order they were added. Calling it again has no effect.
      * <p>
      * When called from a normal thread, it waits for the executor threads to end.
      * When called from inside a task of this scheduler, it does not wait (an
@@ -2713,8 +2895,11 @@ public class Scheduler {
         data.addProperty("temporary_executors_retired", temporaryExecutorsRetired);
         data.addProperty("peak_executors", Math.max(peakExecutors, getActiveExecutorCount()));
         data.addProperty("is_shut_down_on_complete_all_tasks", isShutdownOnCompleteAllTasks());
+        data.addProperty("shutdown_hooks", shutdownHooks.size());
         data.addProperty("total_task_execution_time", getTotalTaskExecutionTime());
         data.addProperty("total_tasks_completed", getTotalTasksCompleted());
+        data.addProperty("total_tasks_scheduled", totalTasksScheduled);
+        data.addProperty("total_tasks_canceled", totalTasksCanceled);
 
         JsonArray ts = new JsonArray(tasks.size());
         for (Task t : tasks.snapshot(TimeSource.now())) {
@@ -2782,6 +2967,38 @@ public class Scheduler {
     }
 
     /**
+     * {@return the total number of times a task was scheduled}
+     * <p>
+     * Every {@link Task#schedule()} the scheduler accepted counts once:
+     * {@code execute}, {@code schedule}, {@code scheduleAtFixedRate} and a task
+     * scheduled again after being canceled or completed. An interval task counts
+     * once, not once per run: going back to the queue after a run is not a new
+     * schedule. A call rejected because the scheduler was shut down does not
+     * count. Together with {@link #getTotalTasksCanceled()} and
+     * {@link #getTotalTasksCompleted()} it shows how the scheduler is used, for
+     * example how many timeouts were set and how many of them were canceled.
+     */
+    public synchronized long getTotalTasksScheduled() {
+        return totalTasksScheduled;
+    }
+
+    /**
+     * {@return the total number of times a task was canceled}
+     * <p>
+     * Counts every {@link Task#cancel()}, {@link Task#cancel(boolean)} (or
+     * {@link #cancelTask(Task)}) that returned {@code true}, the tasks canceled
+     * by {@link #shutdown()} because they were still queued or waiting, and the
+     * interval tasks that were running during the shutdown and will not run
+     * again. A task canceled, scheduled again and canceled again counts twice.
+     * A cancel that returns {@code false} (already canceled or completed, or a
+     * one-shot task that is running, canceled without interrupt) does not
+     * count.
+     */
+    public synchronized long getTotalTasksCanceled() {
+        return totalTasksCanceled;
+    }
+
+    /**
      * {@return how many completed tasks are kept in the log}
      */
     public int getLogSize() {
@@ -2834,7 +3051,7 @@ public class Scheduler {
      * Sets whether the executor threads are daemon threads. Daemon threads do not
      * keep the JVM alive: when only daemon threads are left, the JVM exits even if
      * tasks are queued or running, without calling {@link #shutdown()}, the
-     * {@link #onShutdown(Runnable)} callback or the tasks' {@code finally} blocks.
+     * {@link #onShutdown(Runnable) shutdown hooks} or the tasks' {@code finally} blocks.
      * <p>
      * Must be called before {@link #start()}, like {@link Thread#setDaemon(boolean)}.
      * The flag also applies to executors added later by {@link #setExecutors(int)}.

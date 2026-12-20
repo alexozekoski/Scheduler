@@ -249,6 +249,10 @@ public abstract class Executor implements Runnable {
                 if (!ready) {
                     break;
                 }
+                // a task that ended with the interrupt status set (for example one that restored
+                // it after catching InterruptedException, or one interrupted by cancel(true)) must
+                // not pass it on: every task starts with the status cleared
+                Thread.interrupted();
                 // dynamic scheduler: this executor is now busy; make sure another one is
                 // free for the next due task (cheap check; no-op when not dynamic)
                 beginWork();

@@ -328,6 +328,7 @@ public class Task implements Comparable<Task> {
         // clears the 'error' field and could erase it before onCatch runs
         Exception err = null;
         boolean callbacksAhead = false;
+        boolean canceledByShutdown = false;
         java.util.ArrayDeque<Task> running = RUNNING_IN_THREAD.get();
         running.push(this);
         long startRun = TimeSource.now();
@@ -374,13 +375,18 @@ public class Task implements Comparable<Task> {
                 inExcution = false;
                 executingThread = null;
                 if (!interval) {
-                    scheduled = false;
-                    completed = true;
+                    // canceled with cancel(true) during the run: it ends canceled, not completed;
+                    // rescheduled after that (new generation): the new schedule is left alone
+                    if (generation == gen) {
+                        scheduled = false;
+                        completed = !canceled;
+                    }
                 } else if (scheduler.isShutdown() && generation == gen && !canceled) {
                     // scheduler shut down during the run: the task will not go
                     // back to the queue, so it is marked as canceled
                     scheduled = false;
                     canceled = true;
+                    canceledByShutdown = true;
                 }
                 // the callbacks of this run are still to come: a callback registered
                 // from now on is left for this thread, so it does not run twice
@@ -389,6 +395,9 @@ public class Task implements Comparable<Task> {
                 callbacksAhead = err != null || runFinally != null;
                 notifyAll();
             }
+        }
+        if (canceledByShutdown) {
+            scheduler.countCanceledByShutdown(); // outside the task lock (lock order: scheduler, then task)
         }
 
         if (runner != null && callbacksAhead) {
@@ -423,13 +432,15 @@ public class Task implements Comparable<Task> {
     }
 
     /**
-     * Cancels the task so it does not run (again).
+     * Cancels the task so it does not run (again), without interrupting a run
+     * in progress. Same as {@link #cancel(boolean) cancel(false)}.
      * <ul>
      * <li>A task waiting for its delay is removed from the queue.</li>
      * <li>An interval task can be canceled at any time, even while running or
      * from inside its own body: the current run finishes and it is not
      * scheduled again.</li>
-     * <li>A one-shot task that is already running cannot be canceled.</li>
+     * <li>A one-shot task that is already running cannot be canceled (use
+     * {@link #cancel(boolean) cancel(true)} to interrupt it).</li>
      * </ul>
      * Threads blocked in {@link #get()} are released and
      * {@link TaskListener#onTaskCanceled(Task)} is called. A canceled task
@@ -440,17 +451,54 @@ public class Task implements Comparable<Task> {
      * that is running
      */
     public boolean cancel() {
+        return cancel(false);
+    }
+
+    /**
+     * Cancels the task so it does not run (again) and, with
+     * {@code interrupt == true}, interrupts the thread that is running it.
+     * <ul>
+     * <li>A task waiting for its delay is removed from the queue; nothing is
+     * interrupted, since it is not running.</li>
+     * <li>An interval task that is running is canceled (it is not scheduled
+     * again) and, with {@code interrupt}, its current run is interrupted.</li>
+     * <li>A one-shot task that is running: with {@code interrupt == false} it
+     * cannot be canceled (the call returns {@code false}); with
+     * {@code interrupt == true} it is marked as canceled, its thread is
+     * interrupted and the call returns {@code true}. Its body may still run
+     * until it notices the interrupt (a {@code sleep}, {@code wait}, blocking
+     * I/O or a check of {@link Thread#isInterrupted()}); the task ends as
+     * canceled, not completed, and its {@code onCatch}/{@code onFinally}
+     * callbacks still run for that run.</li>
+     * </ul>
+     * The interrupt reaches only the run of this task: the executor clears the
+     * interrupt status before it starts its next task. Threads blocked in
+     * {@link #get()} are released at once and
+     * {@link TaskListener#onTaskCanceled(Task)} is called. A canceled task can
+     * be scheduled again with {@link #schedule()}.
+     *
+     * @param interrupt {@code true} to interrupt the run in progress, if any
+     * @return {@code true} if the task was canceled; {@code false} if it was
+     * not scheduled, was already canceled or completed, or is a one-shot task
+     * that is running and {@code interrupt} is {@code false}
+     */
+    public boolean cancel(boolean interrupt) {
         long gen;
         synchronized (this) {
             if (!scheduled || canceled || completed) {
                 return false;
             }
-            if (inExcution && !isInterval()) {
+            if (inExcution && !isInterval() && !interrupt) {
                 return false;
             }
             this.canceled = true;
             this.scheduled = false;
             gen = generation;
+            if (interrupt && inExcution && executingThread != null) {
+                // under the task lock: the run cannot end before the interrupt is sent,
+                // so it reaches this run and not another task on the same thread
+                executingThread.interrupt();
+            }
             notifyAll();
         }
         this.scheduler.removeCanceledTask(this, gen);
@@ -884,6 +932,16 @@ public class Task implements Comparable<Task> {
      * {@return the priority weight: {@code 1 + ln(1 + max(0, priority))}}
      */
     private double getPriorityWeight() {
+        return priorityWeight(priority);
+    }
+
+    /**
+     * {@return the weight of a priority in the urgency formula:
+     * {@code 1 + ln(1 + max(0, priority))}}
+     *
+     * @param priority the priority
+     */
+    static double priorityWeight(int priority) {
         return PRIORITY_WEIGHT_BASE + Math.log1p(Math.max(0, priority));
     }
 
@@ -968,7 +1026,7 @@ public class Task implements Comparable<Task> {
      */
     SortKey sortKey(long now) {
         int p = priority;
-        return new SortKey(this, getDelaySystemTime(now), PRIORITY_WEIGHT_BASE + Math.log1p(Math.max(0, p)), p, id);
+        return new SortKey(this, getDelaySystemTime(now), priorityWeight(p), p, id);
     }
 
     /**

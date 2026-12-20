@@ -56,6 +56,7 @@ public class MixedBurstTest {
         AtomicIntegerArray childRuns = new AtomicIntegerArray(MAX);
         AtomicIntegerArray running = new AtomicIntegerArray(MAX);
         AtomicLongArray from = new AtomicLongArray(MAX);
+        AtomicLongArray lastRun = new AtomicLongArray(MAX);
         AtomicInteger ids = new AtomicInteger();
         AtomicInteger oneShotRuns = new AtomicInteger();
         AtomicInteger early = new AtomicInteger();
@@ -121,10 +122,14 @@ public class MixedBurstTest {
                                 if (running.incrementAndGet(id) > 1) {
                                     overlaps.incrementAndGet();
                                 }
-                                if (runs.incrementAndGet(id) == 1) {
-                                    // first run: fixed delay counts from here, fixed rate from the scheduling time
-                                    from.set(id, rate ? self.getStart() : now);
+                                lastRun.set(id, now);
+                                int run = runs.incrementAndGet(id);
+                                if (run == 1) {
+                                    from.set(id, self.getStart()); // scheduling time: where the fixed rate grid starts
                                 } else {
+                                    if (run == 2 && !rate) {
+                                        from.set(id, self.getStart()); // fixed delay: the scheduler's start of the first run
+                                    }
                                     long since = now - self.getStart();
                                     if (since < interval) {
                                         early.incrementAndGet();
@@ -180,7 +185,6 @@ public class MixedBurstTest {
         for (Task t : toCancel) {
             t.cancel();
         }
-        long canceledAt = TimeSource.now();
         Thread.sleep(300);
         int lost = 0;
         int repeated = 0;
@@ -213,7 +217,9 @@ public class MixedBurstTest {
                 default:
                     periodicRuns += n;
                     periodicFewRuns += n < 2 ? 1 : 0;
-                    if (n > 1 + (canceledAt - from.get(id)) / period[id]) {
+                    // run k starts at least k - 1 intervals after the anchor; the body time of the
+                    // last run is never earlier than its start
+                    if (n > 1 && n > 1 + (lastRun.get(id) - from.get(id)) / period[id]) {
                         tooMany++;
                     }
                     break;
